@@ -160,7 +160,7 @@ static void VCH264DecoderOutput(void *decompressionOutputRefCon, void *sourceFra
     VTDecompressionOutputCallbackRecord callback = { VCH264DecoderOutput, (__bridge void *)self };
     VTDecompressionSessionRef session = NULL;
     OSStatus status = VTDecompressionSessionCreate(kCFAllocatorDefault, _format, NULL,
-        (__bridge CFDictionaryRef)attributes, NULL, &callback, &session);
+        (__bridge CFDictionaryRef)attributes, &callback, &session);
     if (status != noErr || !session) {
         if (session) {
             VTDecompressionSessionInvalidate(session);
