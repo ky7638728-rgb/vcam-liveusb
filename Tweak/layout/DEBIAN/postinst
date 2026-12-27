@@ -1,0 +1,9 @@
+#!/bin/sh
+# Restart the media daemon so the freshly installed tweak is loaded.
+for killall in /var/jb/usr/bin/killall /usr/bin/killall; do
+    if [ -x "$killall" ]; then
+        "$killall" mediaserverd >/dev/null 2>&1 || true
+        break
+    fi
+done
+exit 0

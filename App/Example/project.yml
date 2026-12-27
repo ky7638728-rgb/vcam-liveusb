@@ -1,0 +1,34 @@
+name: USBPlayer
+options:
+  deploymentTarget:
+    iOS: "16.0"
+packages:
+  LiveUSB:
+    path: ..
+targets:
+  USBPlayer:
+    type: application
+    platform: iOS
+    sources: [App.swift]
+    dependencies:
+      - package: LiveUSB
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: studio.livemaster.VCamUSB
+        PRODUCT_NAME: USBPlayer
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Info.plist
+        CODE_SIGN_STYLE: Automatic
+schemes:
+  USBPlayer:
+    build:
+      targets:
+        USBPlayer: all
+    run:
+      config: Debug
+    archive:
+      config: Release

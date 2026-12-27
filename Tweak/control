@@ -1,0 +1,10 @@
+Package: com.vcam.liveusb
+Name: VCam LiveUSB
+Version: 0.1.0
+Architecture: iphoneos-arm64
+Description: Receives LiveUSB's local H.264 bridge and exposes it as the system camera.
+Maintainer: VCam LiveUSB Integration
+Author: VCam LiveUSB Integration; upstream vcam-ios by Ethan Arbuckle
+Section: Tweaks
+Depends: mobilesubstrate (>= 0.9.5000)
+Conflicts: com.yourcompany.vcam
