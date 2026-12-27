@@ -1,0 +1,138 @@
+name: Build VCamUSB
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+concurrency:
+  group: vcamusb-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+
+jobs:
+  app:
+    name: Build iPhone app IPA
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen and ldid
+        run: brew install xcodegen ldid
+
+      - name: Generate Xcode project and build the app
+        working-directory: App/Example
+        run: |
+          set -eu
+          xcodegen generate
+          xcodebuild \
+            -project USBPlayer.xcodeproj \
+            -scheme USBPlayer \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA for TrollStore
+        run: |
+          set -eu
+          APP="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/USBPlayer.app"
+          if [ ! -d "$APP" ]; then
+            echo "Built app not found at $APP"
+            find "$RUNNER_TEMP/DerivedData" -maxdepth 7 -name '*.app' -print
+            exit 1
+          fi
+          rm -rf "$RUNNER_TEMP/ipa"
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/ipa/Payload/"
+          # TrollStore preserves the entitlements that are already on the binary.
+          ldid -S"$GITHUB_WORKSPACE/App/Example/Jailbreak.entitlements" \
+            "$RUNNER_TEMP/ipa/Payload/USBPlayer.app/USBPlayer"
+          (cd "$RUNNER_TEMP/ipa" && zip -qry "$GITHUB_WORKSPACE/VCamUSB.ipa" Payload)
+
+      - name: Upload app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VCamUSB-app
+          path: VCamUSB.ipa
+          if-no-files-found: error
+
+  tweak:
+    name: Build rootless tweak package
+    runs-on: macos-latest
+    env:
+      THEOS: ${{ github.workspace }}/theos
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Restore Theos and iOS SDK cache
+        id: theos-cache
+        uses: actions/cache@v4
+        with:
+          path: theos
+          key: theos-iPhoneOS16.5-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Install Theos and iPhoneOS 16.5 SDK
+        if: steps.theos-cache.outputs.cache-hit != 'true'
+        run: |
+          set -eu
+          git clone --depth 1 --recursive --shallow-submodules https://github.com/theos/theos.git theos
+          ./theos/bin/install-sdk iPhoneOS16.5
+
+      - name: Install Theos build tools
+        run: brew install make ldid xz
+
+      - name: Build rootless deb
+        working-directory: Tweak
+        run: |
+          set -eu
+          chmod +x layout/DEBIAN/postinst
+          gmake clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+
+      - name: Upload tweak artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VCamUSB-tweak
+          path: Tweak/packages/*_iphoneos-arm64.deb
+          if-no-files-found: error
+
+  release:
+    name: Publish downloadable files
+    needs: [app, tweak]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built files
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Show files
+        run: ls -l artifacts
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          tag="vcamusb-build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" artifacts/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "VCamUSB build ${GITHUB_RUN_NUMBER}" \
+            --notes "VCamUSB.ipa is for TrollStore. Install the .deb tweak with Sileo or Filza. The IPA contains the RunningBoard entitlement and TrollStore will preserve it." \
+            --latest
