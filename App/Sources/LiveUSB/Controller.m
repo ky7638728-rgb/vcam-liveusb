@@ -115,7 +115,7 @@ static NSString *LMIPv4(NSString *peer) {
     [_panel.toggle addTarget:self action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
     [_panel.collapse addTarget:self action:@selector(hide) forControlEvents:UIControlEventTouchUpInside];
     [_panel.settings addTarget:self action:@selector(configureSRT) forControlEvents:UIControlEventTouchUpInside];
-    [_panel.copyAddress addTarget:self action:@selector(copyAddress) forControlEvents:UIControlEventTouchUpInside];
+    [_panel.addressCopy addTarget:self action:@selector(addressCopy) forControlEvents:UIControlEventTouchUpInside];
     [_panel.camera addTarget:self action:@selector(toggleVirtual) forControlEvents:UIControlEventValueChanged];
     NSNotificationCenter *center=NSNotificationCenter.defaultCenter;
     [center addObserver:self selector:@selector(inactive:) name:UIApplicationWillResignActiveNotification object:nil];
@@ -274,7 +274,7 @@ static NSString *LMIPv4(NSString *peer) {
     [self updatePanel];
 }
 - (BOOL)lan {return _routes.selectedSegmentIndex==1;}
-- (void)copyAddress {
+- (void)addressCopy {
     if(!self.lan || !_ip.length)return;
     UIPasteboard.generalPasteboard.string=_pc.length?_pc:_ip;
     [self note:@"已复制" detail:_pc.length?_pc:_ip];
@@ -408,11 +408,11 @@ static NSString *LMIPv4(NSString *peer) {
         _panel.address.text=_pc.length?_pc:_ip?:@"未获取";
         _panel.portKey.text=@"SRT 端口";
         _panel.port.text=[NSString stringWithFormat:@"%@%lu",_srtSecret.length?@"有密码 · ":@"",(unsigned long)_srtPort];
-        _panel.copyAddress.hidden=!_ip.length;
+        _panel.addressCopy.hidden=!_ip.length;
     }else{
         _panel.addressKey.text=@"连接方式";_panel.address.text=@"USB 数据线";
         _panel.portKey.text=@"配对码";_panel.port.text=input.pairCode.length?input.pairCode:input.authenticated?@"已配对":_player?@"等待配对":@"开始后显示";
-        _panel.copyAddress.hidden=YES;
+        _panel.addressCopy.hidden=YES;
     }
     [_panel.settings setTitle:lan?@"  设置":@"  使用说明" forState:UIControlStateNormal];
     BOOL video=[data[@"video"] boolValue],audio=[data[@"audio"] boolValue];

@@ -165,9 +165,9 @@ static UIImage *TabImage(NSString *title,NSString *icon){
     _address=Text(@"",16,UIFontWeightSemibold,white);
     _portKey=Text(@"SRT 端口",16,UIFontWeightRegular,white);
     _port=Text(@"9000",16,UIFontWeightSemibold,white);
-    _copyAddress=Button(@"",@"doc.on.doc",17);_copyAddress.accessibilityLabel=@"复制地址";
-    [_copyAddress.widthAnchor constraintEqualToConstant:34].active=YES;
-    UIStackView *link=Group(@[Field(_addressKey,_address,_copyAddress),Line(),Field(_portKey,_port,nil)],YES,0);
+    _addressCopy=Button(@"",@"doc.on.doc",17);_addressCopy.accessibilityLabel=@"复制地址";
+    [_addressCopy.widthAnchor constraintEqualToConstant:34].active=YES;
+    UIStackView *link=Group(@[Field(_addressKey,_address,_addressCopy),Line(),Field(_portKey,_port,nil)],YES,0);
     Inset(link,16,0);Panel(link);
     _video=Text(@"未收到",14,UIFontWeightRegular,muted);
     _audio=Text(@"未收到",14,UIFontWeightRegular,muted);
