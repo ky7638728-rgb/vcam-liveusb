@@ -1,6 +1,7 @@
 #import "LMOBSReceiver.h"
 #import "LMAACInput.h"
 #import <QuartzCore/QuartzCore.h>
+#include <libavutil/error.h>
 #include <libavutil/mem.h>
 #include <string.h>
 #include <math.h>
@@ -63,11 +64,14 @@ static int LMRead(void *opaque,uint8_t *bytes,int size){
 @interface LMOBSAttempt : NSObject
 @property(nonatomic) LMOBSRoute route;
 @property(nonatomic) NSUInteger port;
-@property(nonatomic,copy) NSString *secret;
+@property(nonatomic,copy) NSString *secret,*peer;
 @property(atomic) BOOL cancelled;
 @property(nonatomic,strong) LMTSBuffer *fifo;
 @property(nonatomic,strong) VILUSBReceiver *wire;
 @property(nonatomic) double deadline;
+@property(nonatomic) BOOL connected;
+@property(nonatomic,copy) NSString *failedStage;
+@property(nonatomic) int errorCode;
 @property(nonatomic) BOOL sawMedia;
 @property(nonatomic) BOOL fatal;
 - (void)cancel;
@@ -103,6 +107,11 @@ static int LMInterrupt(void *opaque) {
     uint64_t _ticket;
     LMOBSAttempt *_active;
     uint32_t _videos,_audios,_epoch;
+    // Diagnostic counters must not reset the media sequence numbers above.
+    NSUInteger _attemptVideos,_attemptAudios,_retries;
+    NSString *_phase,*_lastStage;
+    int _lastError;
+    BOOL _videoLive,_audioLive;
     LMOBSClock _timing;
     BOOL _needIDR;
 }
@@ -122,6 +131,47 @@ static int LMInterrupt(void *opaque) {
 - (BOOL)authenticated {return self.receiving;}
 - (NSString *)pairCode {
     @synchronized(self){return _active.wire.pairCode?:@"";}
+}
+// State changes are serialized by the receiver lock. Invoke UI code outside
+// that lock and discard events belonging to a stopped or replaced route.
+- (void)emitInput:(NSString *)event code:(int)code {
+    void (^handler)(NSString *,int)=self.onInputEvent;
+    if(!handler)return;
+    uint64_t ticket=_ticket;
+    dispatch_async(dispatch_get_main_queue(),^{
+        @synchronized(self){if(!self->_started || ticket!=self->_ticket)return;}
+        handler(event,code);
+    });
+}
+- (void)clearInputState {
+    _attemptVideos=_attemptAudios=_retries=0;
+    _phase=@"waiting";_lastStage=@"";_lastError=0;
+    _videoLive=_audioLive=NO;
+    self.lastVideo=self.lastAudio=0;
+}
+- (void)expireSignals:(double)now {
+    if(_videoLive && now-self.lastVideo>2){
+        _videoLive=NO;[self emitInput:@"video_lost" code:0];
+    }
+    if(_audioLive && now-self.lastAudio>2){
+        _audioLive=NO;[self emitInput:@"audio_lost" code:0];
+    }
+}
+- (NSDictionary *)inputSnapshot {
+    @synchronized(self){
+        [self expireSignals:CACurrentMediaTime()];
+        return @{@"phase":_phase?:@"waiting",@"video":@(_videoLive),@"audio":@(_audioLive),
+                 @"videos":@(_attemptVideos),@"audios":@(_attemptAudios),@"retries":@(_retries),
+                 @"error":@(_lastError),@"stage":_lastStage?:@""};
+    }
+}
+- (void)connectedAttempt:(LMOBSAttempt *)a {
+    @synchronized(self){
+        if(!a || _active!=a || a.cancelled || a.connected)return;
+        a.connected=YES;_phase=@"connected";
+        self.inputStatus=@"已连接 · 等待节目数据";
+        [self emitInput:@"connected" code:0];
+    }
 }
 - (void)chooseRoute:(LMOBSRoute)route port:(NSUInteger)port password:(NSString *)password {
     @synchronized(self){
@@ -147,6 +197,7 @@ static int LMInterrupt(void *opaque) {
 - (void)schedule {
     uint64_t token=++_ticket;
     [_active cancel];_active=nil;
+    [self clearInputState];
     self.receiving=NO;
     self.inputStatus=_route==LMOBSUSB?@"OBS · 正在连接 USB":@"OBS · 正在启动 SRT";
     dispatch_async(_demux,^{ [self runGeneration:token]; });
@@ -154,6 +205,7 @@ static int LMInterrupt(void *opaque) {
 - (void)stop {
     @synchronized(self){
         ++_ticket;_started=NO;[_active cancel];_active=nil;
+        [self clearInputState];
         self.receiving=NO;_password=nil;
     }
 }
@@ -164,8 +216,12 @@ static int LMInterrupt(void *opaque) {
         @synchronized(self){
             if(!_started || ticket!=_ticket)return;
             _active=a;a.route=_route;a.port=_srtPort;
-            if(a.route==LMOBSLAN)a.secret=_password;
+            if(a.route==LMOBSLAN){a.secret=_password;a.peer=self.callerAddress;}
             self.lastVideo=self.lastAudio=0;
+            _attemptVideos=_attemptAudios=0;
+            _videoLive=_audioLive=NO;
+            _phase=@"waiting";
+            [self emitInput:@"waiting" code:0];
             _timing=(LMOBSClock){0};_needIDR=YES;
             self.inputStatus=a.route==LMOBSLAN?[NSString stringWithFormat:@"OBS · SRT %lu 等待连接",(unsigned long)a.port]:@"OBS · 等待 USB";
         }
@@ -174,11 +230,20 @@ static int LMInterrupt(void *opaque) {
         @synchronized(self){
             if(a!=_active || a.cancelled)return;
             self.receiving=NO;
+            [self expireSignals:INFINITY];
+            if(a.failedStage){
+                _lastStage=a.failedStage;_lastError=a.errorCode;
+                [self emitInput:_lastStage code:_lastError];
+            }
+            if(a.connected)[self emitInput:@"disconnected" code:a.errorCode];
             if(a.fatal){
+                _phase=@"error";
                 self.inputStatus=a.wire.failedPairAttempts>=5?@"USB 配对失败次数过多，请手动重试":@"OBS 输入异常，请核对格式后重试";
                 if(self.onClosed)self.onClosed(self,@"obs-input-error");
                 return;
             }
+            _phase=@"retry";++_retries;
+            [self emitInput:@"retry" code:a.errorCode];
             self.inputStatus=a.route==LMOBSUSB?@"USB 中断，等待重新配对":@"SRT 等待 OBS 重新连接";
         }
         if(a.sawMedia)retry=0;
@@ -189,13 +254,20 @@ static int LMInterrupt(void *opaque) {
 - (BOOL)openUSB:(LMOBSAttempt *)a {
     VILUSBReceiver *wire=[[VILUSBReceiver alloc] initWithPort:_usbPort];
     LMTSBuffer *buffer=a.fifo;
+    __weak LMOBSReceiver *owner=self;
+    __weak LMOBSAttempt *attempt=a;
+    wire.onReady=^(VILUSBReceiver *u,NSDictionary *identity){[owner connectedAttempt:attempt];};
     wire.onOBSTransport=^BOOL(NSData *piece){return [buffer append:piece];};
     wire.onClosed=^(VILUSBReceiver *u,NSString *reason){[buffer finish:reason];};
     @synchronized(self){
         if(_active!=a)return NO;
         a.wire=wire;
     }
-    if(![wire start:NULL])return NO;
+    NSError *error=nil;
+    if(![wire start:&error]){
+        a.failedStage=@"usb_error";a.errorCode=(int)error.code;
+        return NO;
+    }
     if(a.cancelled)return NO;
     return YES;
 }
@@ -222,7 +294,8 @@ static int LMInterrupt(void *opaque) {
     @synchronized(self){
         if(_active!=a || a.cancelled || !self.receiving || a.fifo.reason)return;
         if(self.onTimedPCM)self.onTimedPCM(self,pcm,++_audios,due);
-        self.lastAudio=now;
+        self.lastAudio=now;_audioLive=YES;
+        if(++_attemptAudios==1)[self emitInput:@"audio" code:0];
     }
 }
 - (void)video:(AVPacket *)p stream:(AVStream *)stream audio:(LMAACInput *)audio attempt:(LMOBSAttempt *)a {
@@ -233,7 +306,7 @@ static int LMInterrupt(void *opaque) {
         _needIDR=YES;_timing=(LMOBSClock){0};[audio reset];
         @synchronized(self){
             if(_active!=a)return;
-            self.receiving=NO;self.lastAudio=0;
+            self.receiving=NO;self.lastAudio=0;_phase=@"stream";
             self.inputStatus=@"OBS 时间变化 · 等待关键帧";
         }
     }
@@ -255,6 +328,8 @@ static int LMInterrupt(void *opaque) {
                               @"playing":@YES,@"sourceEpoch":@(_epoch),@"presentedFrames":@(++_videos)};
         self.onH264(self,bytes,_videos,meta,^(BOOL ok){});
         self.lastVideo=now;self.receiving=YES;a.sawMedia=YES;
+        _videoLive=YES;_phase=@"receiving";
+        if(++_attemptVideos==1)[self emitInput:@"video" code:0];
     }
 }
 - (void)readAttempt:(LMOBSAttempt *)a {
@@ -266,7 +341,8 @@ static int LMInterrupt(void *opaque) {
     AVDictionary *opts=NULL;
     LMAACInput *audio=nil;
     int vi=-1,ai=-1;
-    int result=AVERROR_EXIT;
+    NSString *stage=usb?@"usb_error":@"open_error";
+    int result=AVERROR(ENOMEM);
     if(!f||!p){a.fatal=YES;goto cleanup;}
     f->interrupt_callback=(AVIOInterruptCB){LMInterrupt,(__bridge void *)a};
     f->probesize=1024*1024;f->max_analyze_duration=1000000;f->max_streams=16;
@@ -275,34 +351,50 @@ static int LMInterrupt(void *opaque) {
         if(!buf){a.fatal=YES;goto cleanup;}
         io=avio_alloc_context(buf,32768,0,(__bridge void *)a.fifo,LMRead,NULL,NULL);
         if(!io){av_free(buf);a.fatal=YES;goto cleanup;}
-        f->pb=io;f->flags|=AVFMT_FLAG_CUSTOM_IO;
-        result=avformat_open_input(&f,NULL,av_find_input_format("mpegts"),NULL);
     }else{
         av_dict_set(&opts,"protocol_whitelist","srt",0);
         av_dict_set(&opts,"rw_timeout","3500000",0);
         if(a.secret.length)av_dict_set(&opts,"passphrase",a.secret.UTF8String,0);
-        NSString *url=[NSString stringWithFormat:@"srt://0.0.0.0:%lu?mode=listener&transtype=live&latency=120000&listen_timeout=30000000",(unsigned long)a.port];
-        result=avformat_open_input(&f,url.UTF8String,av_find_input_format("mpegts"),&opts);
+        NSString *url=a.peer.length
+          ? [NSString stringWithFormat:@"srt://%@:%lu?mode=caller&transtype=live&latency=200000&connect_timeout=3500",a.peer,(unsigned long)a.port]
+          : [NSString stringWithFormat:@"srt://0.0.0.0:%lu?mode=listener&transtype=live&latency=120000&listen_timeout=30000000",(unsigned long)a.port];
+        // This returns only after the SRT handshake. MPEG-TS probing can
+        // still block if the sender connects without sending program data.
+        result=avio_open2(&io,url.UTF8String,AVIO_FLAG_READ,&f->interrupt_callback,&opts);
+        if(result<0 || a.cancelled)goto cleanup;
+        [self connectedAttempt:a];
         a.deadline=CACurrentMediaTime()+5;
     }
+    stage=@"demux_error";
+    f->pb=io;f->flags|=AVFMT_FLAG_CUSTOM_IO;
+    result=avformat_open_input(&f,NULL,av_find_input_format("mpegts"),NULL);
     if(result<0 || a.cancelled)goto cleanup;
-    @synchronized(self){if(_active==a)self.inputStatus=@"OBS 已连接 · 等待 H.264 关键帧";}
-    while(!a.cancelled && !a.fifo.reason && av_read_frame(f,p)>=0) @autoreleasepool {
+    @synchronized(self){
+        if(_active==a){
+            _phase=@"stream";
+            self.inputStatus=@"OBS 已连接 · 等待 H.264 关键帧";
+            [self emitInput:@"stream" code:0];
+        }
+    }
+    stage=@"read_error";
+    while(!a.cancelled && !a.fifo.reason && (result=av_read_frame(f,p))>=0) @autoreleasepool {
         if(!usb)a.deadline=CACurrentMediaTime()+5;
-        if(p->size>8*1024*1024 || p->stream_index<0 || p->stream_index>=(int)f->nb_streams)break;
+        if(p->size>8*1024*1024 || p->stream_index<0 || p->stream_index>=(int)f->nb_streams){
+            result=AVERROR_INVALIDDATA;break;
+        }
         AVStream *s=f->streams[p->stream_index];
         enum AVCodecID codec=s->codecpar->codec_id;
         if(vi<0&&codec==AV_CODEC_ID_H264)vi=p->stream_index;
         if(ai<0&&codec==AV_CODEC_ID_AAC){
             ai=p->stream_index;
             audio=[[LMAACInput alloc] initWithStream:s];
-            if(!audio){a.fatal=YES;break;}
+            if(!audio){result=AVERROR_INVALIDDATA;a.fatal=YES;break;}
         }
         if(p->flags&AV_PKT_FLAG_CORRUPT){
             if(p->stream_index==vi){
                 _needIDR=YES;_timing=(LMOBSClock){0};
                 @synchronized(self){
-                    if(_active==a){self.receiving=NO;self.lastAudio=0;self.inputStatus=@"OBS 画面中断 · 等待关键帧";}
+                    if(_active==a){self.receiving=NO;self.lastAudio=0;_phase=@"stream";self.inputStatus=@"OBS 画面中断 · 等待关键帧";}
                 }
             }
             [audio reset];
@@ -314,10 +406,21 @@ static int LMInterrupt(void *opaque) {
         av_packet_unref(p);
     }
 cleanup:
+    if(!a.cancelled){
+        if(usb && a.fifo.reason){
+            a.failedStage=@"usb_error";
+            a.errorCode=result<0?result:0;
+        }else if(result<0){
+            a.failedStage=stage;a.errorCode=result;
+        }
+    }
     av_dict_free(&opts);
     av_packet_free(&p);
     if(f)avformat_close_input(&f);
-    if(io){av_freep(&io->buffer);avio_context_free(&io);}
+    if(io){
+        if(usb){av_freep(&io->buffer);avio_context_free(&io);}
+        else avio_closep(&io);
+    }
     if(a.wire.failedPairAttempts>=5 || [a.fifo.reason isEqual:@"protocol-invalid"])a.fatal=YES;
 }
 @end

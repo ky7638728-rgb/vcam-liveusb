@@ -1,3 +1,6 @@
+#import "LMReceiverPanel.h"
+#import "LMReceiverAccount.h"
+#import "LMDiagnostics.h"
 #import "include/LiveUSB.h"
 #import "Player.h"
 #import "LMOBSReceiver.h"
@@ -49,111 +52,113 @@ static NSString *LMPrepareLANAccess(void) {
     return hint;
 }
 
+
+// Match only an explicitly entered IPv4 peer on the same Wi-Fi subnet.
+static NSString *LMIPv4(NSString *peer) {
+    struct in_addr target={0};
+    if(peer.length && (inet_pton(AF_INET,peer.UTF8String,&target)!=1 || peer.length>15))return nil;
+    struct ifaddrs *head=NULL;
+    if(getifaddrs(&head)!=0)return nil;
+    NSString *result=nil;
+    for(const struct ifaddrs *i=head;i;i=i->ifa_next) {
+        if(!i->ifa_addr || !i->ifa_netmask || !i->ifa_name || i->ifa_addr->sa_family!=AF_INET ||
+           !(i->ifa_flags&IFF_UP) || (i->ifa_flags&(IFF_LOOPBACK|IFF_POINTOPOINT)) || strncmp(i->ifa_name,"en",2))continue;
+        struct in_addr a=((const struct sockaddr_in *)i->ifa_addr)->sin_addr;
+        uint32_t own=ntohl(a.s_addr),mask=ntohl(((const struct sockaddr_in *)i->ifa_netmask)->sin_addr.s_addr);
+        uint32_t dest=ntohl(target.s_addr);
+        if(!own || !mask || (peer.length && ((own&mask)!=(dest&mask) || dest==own ||
+          !(dest&~mask) || (dest&~mask)==~mask || IN_MULTICAST(dest)))) continue;
+        char ip[INET_ADDRSTRLEN];
+        if(inet_ntop(AF_INET,&a,ip,sizeof(ip))){result=[NSString stringWithUTF8String:ip];break;}
+    }
+    freeifaddrs(head);
+    return result;
+}
 @interface LMUSBPlayerViewController ()
-- (UIButton *)button:(NSString *)name selector:(SEL)action;
-- (void)updateVirtualButton;
-- (void)logBackgroundFailure:(NSString *)what error:(NSError *)error;
-- (void)stopBackgroundExecution;
-- (void)prepareBackgroundExecution;
-- (NSString *)backgroundStatus;
-- (void)inactive:(NSNotification *)note;
-- (void)active:(NSNotification *)note;
-- (void)interrupted:(NSNotification *)note;
-- (void)pressed:(UILongPressGestureRecognizer *)press;
-- (void)hide;
-- (void)toggleVirtual;
-- (void)toggle;
 - (void)updatePanel;
 - (void)finish:(NSString *)message;
+- (void)startAuthorized;
 @end
 
 @implementation LMUSBPlayerViewController {
     LMPlayer *_player;
-    UIStackView *_panel;
+    LMReceiverPanel *_panel;
     UISegmentedControl *_routes;
-    UIButton *_obsSetup;
-    NSString *_srtSecret;
-    NSString *_lanHint;
-    NSUInteger _srtPort;
-    UILabel *_stats;
-    UIButton *_toggle;
-    UIButton *_virtualToggle;
+    NSString *_srtSecret,*_lanHint,*_pc,*_ip,*_sessionAccount;
+    NSUInteger _srtPort,_generation;
     NSTimer *_refresh;
-    BOOL _visible;
-    BOOL _previousIdle;
-    BOOL _virtualOn;
+    BOOL _visible,_previousIdle,_virtualOn,_checking;
     LMBackgroundAudioKeepAlive *_keepAlive;
     LMSuspensionAssertion *_suspension;
-    NSString *_assertionFailure;
-    NSString *_keepAliveFailure;
-}
-- (UIButton *)button:(NSString *)name selector:(SEL)action {
-    UIButton *b=[UIButton buttonWithType:UIButtonTypeSystem];
-    [b setTitle:name forState:UIControlStateNormal];
-    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
-    [b.heightAnchor constraintGreaterThanOrEqualToConstant:44].active=YES;
-    return b;
+    NSString *_assertionFailure,*_keepAliveFailure;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor=UIColor.blackColor;
     self.overrideUserInterfaceStyle=UIUserInterfaceStyleDark;
-    _virtualOn=YES;
+    _virtualOn=YES;_srtPort=9000;
     UILongPressGestureRecognizer *press=[[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(pressed:)];
-    press.numberOfTouchesRequired=3;
-    press.minimumPressDuration=0.7;
-    press.allowableMovement=24;
-    press.cancelsTouchesInView=NO;
-    [self.view addGestureRecognizer:press];
-    _stats=[UILabel new];_stats.textColor=UIColor.whiteColor;
-    _stats.font=[UIFont monospacedDigitSystemFontOfSize:14 weight:UIFontWeightMedium];
-    _stats.numberOfLines=0;_stats.textAlignment=NSTextAlignmentCenter;
-    _stats.text=@"选择 OBS 连接方式，再开始接收";
-    UILabel *title=[UILabel new];title.text=@"VCamUSB  /  OBS 画面与声音";
-    title.font=[UIFont boldSystemFontOfSize:18];title.textAlignment=NSTextAlignmentCenter;title.numberOfLines=0;
-    _toggle=[self button:@"开始接收" selector:@selector(toggle)];
-    _virtualToggle=[self button:@"" selector:@selector(toggleVirtual)];
-    [self updateVirtualButton];
-    UIButton *hide=[self button:@"收起 · 三指长按 0.7 秒唤出" selector:@selector(hide)];
-    _srtPort=9000;
-    _routes=[[UISegmentedControl alloc] initWithItems:@[@"OBS · USB",@"OBS · 局域网"]];
-    _routes.selectedSegmentIndex=0;
+    press.numberOfTouchesRequired=3;press.minimumPressDuration=.7;press.allowableMovement=24;
+    press.cancelsTouchesInView=NO;[self.view addGestureRecognizer:press];
+    _panel=[[LMReceiverPanel alloc] initWithFrame:CGRectZero];
+    _panel.camera.on=_virtualOn;
+    _panel.translatesAutoresizingMaskIntoConstraints=NO;[self.view addSubview:_panel];
+    [NSLayoutConstraint activateConstraints:@[
+        [_panel.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [_panel.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [_panel.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [_panel.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor]]];
+    _routes=_panel.routes;
     [_routes addTarget:self action:@selector(selectRoute) forControlEvents:UIControlEventValueChanged];
-    _obsSetup=[self button:@"局域网设置 · 9000" selector:@selector(configureSRT)];
-    _panel=[[UIStackView alloc] initWithArrangedSubviews:@[title,_routes,_stats,_obsSetup,_toggle,_virtualToggle,hide]];
-    _panel.axis=UILayoutConstraintAxisVertical;_panel.spacing=6;
-    _panel.backgroundColor=[UIColor colorWithWhite:0.09 alpha:0.94];
-    _panel.layer.cornerRadius=18;
-    _panel.layoutMarginsRelativeArrangement=YES;
-    _panel.layoutMargins=UIEdgeInsetsMake(18,12,12,12);
-    _panel.translatesAutoresizingMaskIntoConstraints=NO;
-    [self.view addSubview:_panel];
-    NSLayoutConstraint *width=[_panel.widthAnchor constraintEqualToConstant:355];width.priority=UILayoutPriorityDefaultHigh;
-    [NSLayoutConstraint activateConstraints:@[width,
-        [_panel.widthAnchor constraintLessThanOrEqualToAnchor:self.view.safeAreaLayoutGuide.widthAnchor constant:-24],
-        [_panel.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
-        [_panel.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor]]];
+    [_panel.account addTarget:self action:@selector(account) forControlEvents:UIControlEventTouchUpInside];
+    [_panel.diagnostics addTarget:self action:@selector(diagnostics) forControlEvents:UIControlEventTouchUpInside];
+    [_panel.toggle addTarget:self action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
+    [_panel.collapse addTarget:self action:@selector(hide) forControlEvents:UIControlEventTouchUpInside];
+    [_panel.settings addTarget:self action:@selector(configureSRT) forControlEvents:UIControlEventTouchUpInside];
+    [_panel.copyAddress addTarget:self action:@selector(copyAddress) forControlEvents:UIControlEventTouchUpInside];
+    [_panel.camera addTarget:self action:@selector(toggleVirtual) forControlEvents:UIControlEventValueChanged];
     NSNotificationCenter *center=NSNotificationCenter.defaultCenter;
     [center addObserver:self selector:@selector(inactive:) name:UIApplicationWillResignActiveNotification object:nil];
     [center addObserver:self selector:@selector(active:) name:UIApplicationDidBecomeActiveNotification object:nil];
     [center addObserver:self selector:@selector(interrupted:) name:AVAudioSessionInterruptionNotification object:nil];
+    [center addObserver:self selector:@selector(accountChanged:) name:@"LMReceiverAccountChanged" object:nil];
+    [self updatePanel];
 }
 - (void)dealloc {
     [NSNotificationCenter.defaultCenter removeObserver:self];
-    if (_refresh) [_refresh invalidate];
+    [_refresh invalidate];
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews]; _player.display.frame=self.view.bounds;
+    UIEdgeInsets safe=self.view.window?self.view.window.safeAreaInsets:self.view.safeAreaInsets;
+    _panel.contentInset=safe;
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];_visible=YES;
+    [self updatePanel];
 }
 - (void)viewWillDisappear:(BOOL)animated {
-    _visible=NO;[self finish:@"已停止"];[super viewWillDisappear:animated];
+    _visible=NO;
+    if(self.isMovingFromParentViewController || self.isBeingDismissed)[self finish:@"已停止"];
+    [super viewWillDisappear:animated];
 }
-- (void)updateVirtualButton {
-    [_virtualToggle setTitle:_virtualOn?@"系统虚拟摄像头：开":@"系统虚拟摄像头：关"
-                    forState:UIControlStateNormal];
+- (void)accountChanged:(NSNotification *)note {
+    if(_checking){_checking=NO;++_generation;}
+    [self updatePanel];
+}
+- (void)account {
+    if(!self.presentedViewController && !_checking)
+        [self presentViewController:LMReceiverAccount.shared.accountScreen animated:YES completion:nil];
+}
+- (void)diagnostics {
+    if(!self.presentedViewController && !_checking)
+        [self presentViewController:LMDiagnostics.shared.screen animated:YES completion:nil];
+}
+- (void)note:(NSString *)title detail:(NSString *)message {
+    if(self.presentedViewController || !self.view.window)return;
+    UIAlertController *a=[UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
 }
 - (void)logBackgroundFailure:(NSString *)what error:(NSError *)error {
     NSLog(@"[VCamUSB] %@: %@", what, error.localizedDescription ?: @"unknown");
@@ -220,7 +225,8 @@ static NSString *LMPrepareLANAccess(void) {
     [self finish:@"离开前台，接收已停止"];
 }
 - (void)active:(NSNotification *)note {
-    if (!_player) return;
+    _ip=nil;
+    if (!_player){[self updatePanel];return;}
     if (_routes.selectedSegmentIndex==1 && !_player.usb.authenticated)
         _lanHint=LMPrepareLANAccess();
     if (_virtualOn && !_suspension.isRunning && !_keepAlive.isRunning) [self prepareBackgroundExecution];
@@ -254,115 +260,205 @@ static NSString *LMPrepareLANAccess(void) {
     });
 }
 - (void)pressed:(UILongPressGestureRecognizer *)press {
-    if (press.state==UIGestureRecognizerStateBegan && _player) _panel.hidden=!_panel.hidden;
+    if (press.state==UIGestureRecognizerStateBegan && _player && !self.presentedViewController) {
+        _panel.hidden=!_panel.hidden;[self updatePanel];
+    }
 }
 - (void)hide { if (_player) _panel.hidden=YES; }
 - (void)toggleVirtual {
-    _virtualOn=!_virtualOn;
-    [self updateVirtualButton];
-    if (!_player) return;
+    _virtualOn=_panel.camera.isOn;
+    if (!_player)return;
     _player.virtualCameraEnabled=_virtualOn;
     if (_virtualOn) [self prepareBackgroundExecution];
     else [self stopBackgroundExecution];
     [self updatePanel];
 }
+- (BOOL)lan {return _routes.selectedSegmentIndex==1;}
+- (void)copyAddress {
+    if(!self.lan || !_ip.length)return;
+    UIPasteboard.generalPasteboard.string=_pc.length?_pc:_ip;
+    [self note:@"已复制" detail:_pc.length?_pc:_ip];
+}
 - (void)selectRoute {
-    _lanHint=_routes.selectedSegmentIndex==1 ? LMPrepareLANAccess() : nil;
-    if(!_player){
-        _stats.text=_routes.selectedSegmentIndex?(_lanHint ?: @"请允许本地网络访问，再点开始接收"):@"点击开始后使用电脑转发器配对";
-        return;
+    if(_checking)return;
+    if(_player && ![_sessionAccount isEqual:LMReceiverAccount.shared.accountID]){
+        _routes.selectedSegmentIndex=1-_routes.selectedSegmentIndex;
+        [self note:@"账户已变化" detail:@"原接收继续运行。如需切换方式，请停止后重新开始。"];return;
     }
-    LMOBSReceiver *input=(LMOBSReceiver *)_player.usb;
-    [input chooseRoute:_routes.selectedSegmentIndex?LMOBSLAN:LMOBSUSB port:_srtPort password:_srtSecret];
+    _lanHint=self.lan?LMPrepareLANAccess():nil;
+    if(_player){
+        if(self.lan && _pc.length && !LMIPv4(_pc)){
+            _routes.selectedSegmentIndex=0;
+            [self note:@"请核对电脑地址" detail:@"当前网络与保存的电脑地址不在同一网段。"];return;
+        }
+        [LMDiagnostics.shared beginRoute:self.lan?@"wifi":@"usb"];
+        [(LMOBSReceiver *)_player.usb chooseRoute:self.lan?LMOBSLAN:LMOBSUSB port:_srtPort password:_srtSecret];
+    }
     [self updatePanel];
 }
 - (void)configureSRT {
-    if(_player || self.presentedViewController)return;
-    UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"OBS 局域网接收"
-        message:@"端口 1024–65535。临时密码可留空，仅在可信网络测试。"
-        preferredStyle:UIAlertControllerStyleAlert];
-    NSString *port=@(_srtPort).stringValue;
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *f){
-        f.text=port; f.keyboardType=UIKeyboardTypeNumberPad;
+    if(self.presentedViewController || _checking)return;
+    if(!self.lan){
+        [self note:@"USB 直连" detail:@"用数据线连接并信任电脑。在电脑转发器中输入本页配对码。OBS 使用本机 SRT 地址，混音选择 AAC。配对码仅在当前连接有效。"];return;
+    }
+    _ip=LMIPv4(_pc);
+    NSString *url=[NSString stringWithFormat:@"srt://%@:%lu?mode=%@&transtype=live&latency=200000",_pc.length?_pc:(_ip?:@"手机IP"),(unsigned long)_srtPort,_pc.length?@"listener":@"caller"];
+    if(_player){
+        NSString *hint=[NSString stringWithFormat:@"电脑 OBS 的自定义服务器\n%@\n\n%@\n调整连接方式或端口前，请先停止接收。",url,_srtSecret.length?@"两端须使用同一个临时密码。":@"未设置密码，仅在可信网络使用。"];
+        [self note:@"当前连接设置" detail:hint];return;
+    }
+    UIAlertController *a=[UIAlertController alertControllerWithTitle:@"局域网设置" message:@"默认由电脑连接手机。若要手机主动连接，请在第三栏填同一局域网的电脑 IPv4，并让 OBS 使用 listener 模式。密码仅保留到停止接收。" preferredStyle:UIAlertControllerStyleAlert];
+    [a addTextFieldWithConfigurationHandler:^(UITextField *f){
+        f.text=@(self->_srtPort).stringValue;f.placeholder=@"SRT 端口 1024–65535";f.keyboardType=UIKeyboardTypeNumberPad;
     }];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *f){
-        f.secureTextEntry=YES; f.keyboardType=UIKeyboardTypeASCIICapable;
-        f.placeholder=@"临时密码 · 10–79 位英文字母或数字";
+    [a addTextFieldWithConfigurationHandler:^(UITextField *f){
+        f.secureTextEntry=YES;f.keyboardType=UIKeyboardTypeASCIICapable;
+        f.text=self->_srtSecret;f.placeholder=@"可选密码 · 10–79 位字母或数字";
     }];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [a addTextFieldWithConfigurationHandler:^(UITextField *f){
+        f.keyboardType=UIKeyboardTypeNumbersAndPunctuation;f.text=self->_pc;f.placeholder=@"电脑 IPv4 · 留空由电脑发起";
+    }];
     __weak typeof(self) weak=self;
-    __weak UIAlertController *dialog=alert;
-    [alert addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
-        typeof(self) owner=weak;
-        if(!owner || owner->_player)return;
-        NSString *value=dialog.textFields.firstObject.text;
-        NSString *secret=dialog.textFields.lastObject.text;
-        NSInteger number=value.integerValue;
-        if(number<1024 || number>65535 || ![value isEqualToString:@(number).stringValue] ||
-           (secret.length && ![[NSPredicate predicateWithFormat:@"SELF MATCHES %@",@"[a-zA-Z0-9]{10,79}"] evaluateWithObject:secret])){
-            owner->_stats.text=@"端口或密码格式有误，已保留原设置";return;
+    __weak UIAlertController *dialog=a;
+    [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
+        typeof(self) owner=weak;if(!owner||owner->_player)return;
+        NSArray<UITextField *> *fields=dialog.textFields;
+        NSString *port=fields[0].text,*secret=fields[1].text,*pc=fields[2].text;
+        NSInteger number=port.integerValue;
+        if(number<1024 || number>65535 || ![port isEqual:@(number).stringValue] ||
+           (secret.length && ![[NSPredicate predicateWithFormat:@"SELF MATCHES %@",@"[a-zA-Z0-9]{10,79}"] evaluateWithObject:secret]) ||
+           (pc.length && !LMIPv4(pc))){
+            [owner->_panel statusTitle:@"设置未保存" hint:@"请核对端口、密码长度和电脑的同网段 IPv4" state:3];return;
         }
-        owner->_srtPort=number; owner->_srtSecret=[secret copy];
-        [owner->_obsSetup setTitle:[NSString stringWithFormat:@"局域网设置 · %@ · %@",value,secret.length?@"有密码":@"无密码"]
-                           forState:UIControlStateNormal];
+        owner->_srtPort=number;owner->_srtSecret=[secret copy];owner->_pc=[pc copy];
         [owner selectRoute];
     }]];
-    [self presentViewController:alert animated:YES completion:nil];
+    [self presentViewController:a animated:YES completion:nil];
 }
 - (void)toggle {
-    if (_player) {[self finish:@"已停止"];return;}
-    if (!_visible || UIApplication.sharedApplication.applicationState!=UIApplicationStateActive) return;
-    _lanHint=_routes.selectedSegmentIndex==1 ? LMPrepareLANAccess() : nil;
+    if(_player){[self finish:@"已停止接收"];return;}
+    if(_checking || !_visible || self.presentedViewController)return;
+    if(!LMReceiverAccount.shared.signedIn){[self account];return;}
+    if(self.lan && _pc.length && !LMIPv4(_pc)){
+        [self note:@"请核对电脑地址" detail:@"请在设置中填写当前同网段的电脑 IPv4，或留空。"];return;
+    }
+    _checking=YES;NSUInteger generation=++_generation;
+    NSString *account=LMReceiverAccount.shared.accountID;
+    [self updatePanel];
+    __weak typeof(self) weak=self;
+    [LMReceiverAccount.shared authorizeOutput:^(BOOL allowed,NSString *message){
+        typeof(self) owner=weak;
+        if(!owner || owner->_generation!=generation)return;
+        owner->_checking=NO;[owner updatePanel];
+        if(!owner->_visible||owner.presentedViewController||UIApplication.sharedApplication.applicationState!=UIApplicationStateActive)return;
+        if(!allowed || !account.length || ![account isEqual:LMReceiverAccount.shared.accountID]){
+            [owner note:@"未能开始接收" detail:message.length?message:@"请重新登录并确认设备输出权益"];return;
+        }
+        owner->_sessionAccount=account;[owner startAuthorized];
+    }];
+}
+- (void)startAuthorized {
+    _lanHint=self.lan?LMPrepareLANAccess():nil;
     NSError *error=nil;
     AVAudioSession *session=AVAudioSession.sharedInstance;
     // Mixing avoids interrupting the camera/audio app that will be in front while
     // this app is feeding it through the virtual camera.
     if (![session setCategory:AVAudioSessionCategoryPlayback withOptions:AVAudioSessionCategoryOptionMixWithOthers error:&error] ||
         ![session setActive:YES error:&error]) {
-        _stats.text=error.localizedDescription;return;
+        [self note:@"音频启动失败" detail:error.localizedDescription];return;
     }
     _previousIdle=UIApplication.sharedApplication.idleTimerDisabled;
     UIApplication.sharedApplication.idleTimerDisabled=YES;
     _player=[LMPlayer new];
-    _obsSetup.hidden=YES;
-    [(LMOBSReceiver *)_player.usb chooseRoute:_routes.selectedSegmentIndex?LMOBSLAN:LMOBSUSB
-                                         port:_srtPort password:_srtSecret];
+    LMOBSReceiver *input=(LMOBSReceiver *)_player.usb;
+    input.callerAddress=_pc;
+    [input chooseRoute:self.lan?LMOBSLAN:LMOBSUSB port:_srtPort password:_srtSecret];
+    [LMDiagnostics.shared beginRoute:self.lan?@"wifi":@"usb"];
+    __weak LMOBSReceiver *weakInput=input;
+    input.onInputEvent=^(NSString *event,int code){
+        LMOBSReceiver *live=weakInput;
+        if(live)[LMDiagnostics.shared record:event code:code snapshot:live.inputSnapshot];
+    };
     _player.display.frame=self.view.bounds;
     [self.view.layer insertSublayer:_player.display atIndex:0];
-    if (![_player start]) {[self finish:_player.failure];return;}
+    if(![_player start]){[self finish:_player.failure];return;}
     _player.virtualCameraEnabled=_virtualOn;
-    if (_virtualOn) [self prepareBackgroundExecution];
-    [_toggle setTitle:@"停止接收" forState:UIControlStateNormal];
-    __weak LMUSBPlayerViewController *weak=self;
-    _refresh=[NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t){[weak updatePanel];}];
+    if(_virtualOn)[self prepareBackgroundExecution];
+    __weak typeof(self) weak=self;
+    _refresh=[NSTimer scheduledTimerWithTimeInterval:.5 repeats:YES block:^(NSTimer *t){[weak updatePanel];}];
     [self updatePanel];
 }
 - (void)updatePanel {
-    if (!_player)return;
-    if (_player.failure.length) {[self finish:_player.failure];return;}
-    if (!_player.isVirtualCameraEnabled && _player.display.status==AVQueuedSampleBufferRenderingStatusFailed) {
+    if(!_panel)return;
+    if(_player.failure.length){[self finish:_player.failure];return;}
+    if(_player && !_player.isVirtualCameraEnabled && _player.display.status==AVQueuedSampleBufferRenderingStatusFailed){
         [self finish:@"视频渲染失败，请重新连接"];return;
     }
-    NSMutableString *text=[[_player statistics] mutableCopy];
-    if (_routes.selectedSegmentIndex==1 && !_player.usb.authenticated)
-        [text appendFormat:@"\n%@",_lanHint ?: @"若无法连接，请检查「设置 → 隐私与安全性 → 本地网络」"];
-    NSString *background=[self backgroundStatus];
-    if (background.length) [text appendFormat:@"\n%@",background];
-    if (_player.isVirtualCameraEnabled && _player.display.status==AVQueuedSampleBufferRenderingStatusFailed) {
-        [text appendString:@"\n前台预览异常，虚拟摄像头通道仍继续接收"];
+    BOOL lan=self.lan,ready=LMReceiverAccount.shared.signedIn;
+    LMOBSReceiver *input=(LMOBSReceiver *)_player.usb;
+    NSDictionary *data=input.inputSnapshot;
+    if(input)[LMDiagnostics.shared refreshSnapshot:data];
+    [_panel displayRunning:_player!=nil busy:_checking ready:ready];
+    if(_panel.hidden)return;
+    if(lan){
+        static CFTimeInterval lastAddressCheck;
+        if(!_player || CACurrentMediaTime()-lastAddressCheck>=5){_ip=LMIPv4(_pc);lastAddressCheck=CACurrentMediaTime();}
+        _panel.addressKey.text=_pc.length?@"电脑 IP":@"手机 IP";
+        _panel.address.text=_pc.length?_pc:_ip?:@"未获取";
+        _panel.portKey.text=@"SRT 端口";
+        _panel.port.text=[NSString stringWithFormat:@"%@%lu",_srtSecret.length?@"有密码 · ":@"",(unsigned long)_srtPort];
+        _panel.copyAddress.hidden=!_ip.length;
+    }else{
+        _panel.addressKey.text=@"连接方式";_panel.address.text=@"USB 数据线";
+        _panel.portKey.text=@"配对码";_panel.port.text=input.pairCode.length?input.pairCode:input.authenticated?@"已配对":_player?@"等待配对":@"开始后显示";
+        _panel.copyAddress.hidden=YES;
     }
-    _stats.text=text;
+    [_panel.settings setTitle:lan?@"  设置":@"  使用说明" forState:UIControlStateNormal];
+    BOOL video=[data[@"video"] boolValue],audio=[data[@"audio"] boolValue];
+    UIColor *muted=[UIColor colorWithRed:.67 green:.76 blue:.81 alpha:1];
+    _panel.video.text=video?@"接收中":[data[@"videos"] integerValue]?@"已中断":@"未收到";
+    _panel.audio.text=audio?@"接收中":[data[@"audios"] integerValue]?@"已中断":@"未收到";
+    _panel.video.textColor=video?_panel.diagnostics.tintColor:muted;
+    _panel.audio.textColor=audio?_panel.diagnostics.tintColor:muted;
+    if(!_player){
+        NSString *title=_checking?@"正在核验会员":lan?@"OBS 局域网接收":@"OBS USB 直连";
+        NSString *hint=lan?(_lanHint?:(_pc.length?@"由手机发起连接，请先在电脑开启 SRT 监听":@"电脑和手机需连接同一局域网")):@"请使用数据线连接电脑，打开 OBS 转发器";
+        [_panel statusTitle:title hint:hint state:0];return;
+    }
+    NSString *phase=data[@"phase"];
+    NSString *title=lan?(_pc.length?@"正在连接电脑":@"等待 OBS 连接"):@"等待 USB 配对";
+    NSString *hint=lan?(_lanHint?:(_pc.length?@"请确认电脑 OBS 已使用 listener 模式":@"请在电脑 OBS 中点击「开始直播」")):@"请在电脑转发器中输入配对码";
+    NSInteger state=1;
+    if([phase isEqual:@"connected"]){title=@"OBS 已连接";hint=@"等待 MPEG-TS 节目数据";}
+    else if([phase isEqual:@"stream"]){title=@"已收到节目数据";hint=@"等待 H.264 视频关键帧";}
+    else if([phase isEqual:@"retry"] || [phase isEqual:@"error"]){
+        title=[phase isEqual:@"error"]?@"接收异常":@"正在重新连接";
+        hint=[NSString stringWithFormat:@"最近错误 %d · 详情见连接诊断",[data[@"error"] intValue]];state=3;
+    }else if([phase isEqual:@"receiving"]){
+        title=video?(audio?@"音画接收中":@"已收到画面"):(audio?@"已收到声音":@"信号中断");
+        hint=video&&audio?@"正在接收电脑 OBS 的实时画面和声音":video?@"等待 AAC 音频，请检查 OBS 混音轨":@"等待视频恢复";
+        state=video&&audio?2:1;
+    }else if([data[@"retries"] integerValue]>0){
+        hint=[NSString stringWithFormat:@"已重试 %@ 次 · 点「连接诊断」查看详情",data[@"retries"]];
+    }
+    [_panel statusTitle:title hint:hint state:state];
+    NSString *report=_player.statistics;
+    if([report containsString:@"系统虚拟摄像头 未启动"])_panel.tip.text=@"系统虚拟摄像头未启动，请检查输出状态";
+    else if(_player.display.status==AVQueuedSampleBufferRenderingStatusFailed)_panel.tip.text=@"预览异常，接收仍在继续";
+    else if(_virtualOn && !_suspension.isRunning && !_keepAlive.isRunning)_panel.tip.text=@"请保持应用在前台接收";
+    else _panel.tip.text=@"三指长按 0.7 秒可再次打开面板";
 }
 - (void)finish:(NSString *)message {
-    if (!_player)return;
+    if(!_player)return;
     [_refresh invalidate];_refresh=nil;
+    [LMDiagnostics.shared stop];
     [_player stop];[_player.display removeFromSuperlayer];_player=nil;
     [self stopBackgroundExecution];
     UIApplication.sharedApplication.idleTimerDisabled=_previousIdle;
     [AVAudioSession.sharedInstance setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:NULL];
-    _srtSecret=nil;_lanHint=nil;_obsSetup.hidden=NO;
-    [_obsSetup setTitle:[NSString stringWithFormat:@"局域网设置 · %lu",(unsigned long)_srtPort] forState:UIControlStateNormal];
-    _stats.text=message;_panel.hidden=NO;
-    [_toggle setTitle:@"重新接收" forState:UIControlStateNormal];
+    _srtSecret=nil;_lanHint=nil;_sessionAccount=nil;
+    _panel.hidden=NO;[self updatePanel];
+    if(message.length)[_panel statusTitle:message hint:@"可在「连接诊断」查看接收记录" state:0];
 }
 @end
