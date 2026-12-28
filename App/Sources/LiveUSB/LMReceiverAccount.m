@@ -46,7 +46,40 @@ static void LMMain(dispatch_block_t block) {
     else dispatch_async(dispatch_get_main_queue(), block);
 }
 
-typedef void (^LMResponse)(NSInteger status, NSDictionary *json, NSData *package);
+// Keep diagnostics local. Never display error.userInfo, request URLs, bodies or tokens.
+static NSString *LMConnectionError(NSInteger status, NSError *error, NSString *rejected) {
+    if (rejected.length) return status ? [NSString stringWithFormat:@"%@（HTTP %ld）",rejected,(long)status] : rejected;
+    if (status == 429) return @"请求过于频繁，请稍后再试（HTTP 429）";
+    if (status && status != 200) return [NSString stringWithFormat:@"官网暂时无法处理请求（HTTP %ld）",(long)status];
+    if (!error) return status == 200 ? @"官网返回的数据不完整" : @"没有收到官网响应";
+    if (![error.domain isEqualToString:NSURLErrorDomain]) return @"连接未完成，请检查手机网络";
+    NSString *cause;
+    switch (error.code) {
+        case NSURLErrorNotConnectedToInternet:
+        case NSURLErrorDataNotAllowed:
+            cause = @"App 无法联网。请检查 Wi-Fi 和直播大师的无线数据权限"; break;
+        case NSURLErrorTimedOut:
+            cause = @"连接官网超时，请换个网络再试"; break;
+        case NSURLErrorDNSLookupFailed:
+        case NSURLErrorCannotFindHost:
+        case NSURLErrorCannotConnectToHost:
+            cause = @"无法连接官网，请确认当前网络可访问官网"; break;
+        case NSURLErrorNetworkConnectionLost:
+            cause = @"与官网的连接已中断"; break;
+        case NSURLErrorSecureConnectionFailed:
+        case NSURLErrorServerCertificateHasBadDate:
+        case NSURLErrorServerCertificateNotYetValid:
+        case NSURLErrorServerCertificateUntrusted:
+        case NSURLErrorServerCertificateHasUnknownRoot:
+        case NSURLErrorAppTransportSecurityRequiresSecureConnection:
+            cause = @"安全连接验证失败，请检查系统日期和网络。请勿忽略证书警告"; break;
+        default: cause = @"连接官网失败";
+    }
+    return [NSString stringWithFormat:@"%@（%ld）",cause,(long)error.code];
+}
+
+typedef void (^LMResponse)(NSInteger status, NSDictionary *json, NSData *package,
+                           NSString *problem, BOOL confirmedUnsent);
 typedef void (^LMSignedResult)(NSDictionary *json, NSData *package, NSString *message);
 @interface LMAccountTransfer : NSObject
 @property(nonatomic, strong) NSURLSessionDataTask *task;
@@ -56,6 +89,8 @@ typedef void (^LMSignedResult)(NSDictionary *json, NSData *package, NSString *me
 @property(nonatomic) NSInteger status;
 @property(nonatomic) BOOL binary;
 @property(nonatomic) BOOL authenticated;
+@property(nonatomic, copy) NSString *rejected;
+@property(nonatomic) BOOL checkedMetrics, startedSending;
 @end
 @implementation LMAccountTransfer
 @end
@@ -79,6 +114,7 @@ typedef void (^LMSignedResult)(NSDictionary *json, NSData *package, NSString *me
 @property(nonatomic) NSUInteger generation;
 @property(nonatomic) BOOL pairing;
 @property(nonatomic, strong) NSDate *startUncertainUntil;
+@property(nonatomic, copy) NSString *startFailure;
 - (void)request:(NSString *)path body:(NSDictionary *)body token:(NSString *)token
          binary:(BOOL)binary completion:(LMResponse)completion;
 - (void)replaceIdentity:(LMAccountIdentity *)identity;
@@ -160,9 +196,9 @@ typedef void (^LMSignedResult)(NSDictionary *json, NSData *package, NSString *me
     [r setValue:(binary ? @"*/*" : @"application/json") forHTTPHeaderField:@"Accept"];
     [r setValue:@"no-store" forHTTPHeaderField:@"Cache-Control"];
     if (body) {
-        if (![NSJSONSerialization isValidJSONObject:body]) { completion(0,nil,nil); return; }
+        if (![NSJSONSerialization isValidJSONObject:body]) { completion(0,nil,nil,@"请求数据无效",YES); return; }
         NSData *payload = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
-        if (!payload || payload.length > LMJSONLimit) { completion(0,nil,nil); return; }
+        if (!payload || payload.length > LMJSONLimit) { completion(0,nil,nil,@"请求数据无效",YES); return; }
         [r setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
         r.HTTPBody = payload;
     }
@@ -180,14 +216,18 @@ typedef void (^LMSignedResult)(NSDictionary *json, NSData *package, NSString *me
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
     willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
     completionHandler:(void (^)(NSURLRequest *))completionHandler {
+    LMAccountTransfer *entry = _transfers[@(task.taskIdentifier)];
+    entry.status = response.statusCode;
+    entry.rejected = @"官网请求被重定向，已停止连接";
     completionHandler(nil);
 }
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task
     didReceiveResponse:(NSURLResponse *)response
     completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
     LMAccountTransfer *entry = _transfers[@(task.taskIdentifier)];
-    if (!entry || ![response isKindOfClass:NSHTTPURLResponse.class] ||
+    if (!entry || entry.rejected || ![response isKindOfClass:NSHTTPURLResponse.class] ||
         ![response.URL isEqual:task.originalRequest.URL]) {
+        if (!entry.rejected) entry.rejected = @"官网响应地址不匹配";
         completionHandler(NSURLSessionResponseCancel);
         return;
     }
@@ -199,6 +239,7 @@ typedef void (^LMSignedResult)(NSDictionary *json, NSData *package, NSString *me
         [mime isEqualToString:@"application/json"];
     if (!validType || (entry.status >= 300 && entry.status < 400) ||
         response.expectedContentLength > (int64_t)entry.limit) {
+        entry.rejected = !validType ? @"官网响应格式不符" : @"官网响应未通过校验";
         completionHandler(NSURLSessionResponseCancel);
         return;
     }
@@ -206,8 +247,16 @@ typedef void (^LMSignedResult)(NSDictionary *json, NSData *package, NSString *me
 }
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data {
     LMAccountTransfer *entry = _transfers[@(task.taskIdentifier)];
-    if (!entry || data.length > entry.limit - entry.bytes.length) { [task cancel]; return; }
+    if (!entry || data.length > entry.limit - entry.bytes.length) { entry.rejected = @"官网响应过大"; [task cancel]; return; }
     [entry.bytes appendData:data];
+}
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didFinishCollectingMetrics:(NSURLSessionTaskMetrics *)metrics {
+    LMAccountTransfer *entry = _transfers[@(task.taskIdentifier)];
+    entry.checkedMetrics = metrics.transactionMetrics.count > 0;
+    for (NSURLSessionTaskTransactionMetrics *m in metrics.transactionMetrics) {
+        if (m.requestStartDate || m.countOfRequestBodyBytesSent != 0 || m.countOfRequestHeaderBytesSent != 0)
+            entry.startedSending = YES;
+    }
 }
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
     NSNumber *key = @(task.taskIdentifier);
@@ -216,16 +265,20 @@ typedef void (^LMSignedResult)(NSDictionary *json, NSData *package, NSString *me
     [_transfers removeObjectForKey:key];
     NSDictionary *json = nil;
     NSData *package = nil;
-    if (!error && entry.bytes.length) {
+    if (!error && !entry.rejected && entry.bytes.length) {
         if (entry.binary && entry.status == 200) package = entry.bytes;
         else json = LMMap([NSJSONSerialization JSONObjectWithData:entry.bytes options:0 error:nil]);
     }
-    entry.completion(error && entry.status != 401 ? 0 : entry.status,json,package);
+    BOOL unsent = !entry.status && error && !entry.rejected && entry.checkedMetrics &&
+        !entry.startedSending && task.countOfBytesSent == 0;
+    NSString *issue = (entry.status == 200 && (json || package)) ? nil :
+        LMConnectionError(entry.status,error,entry.rejected);
+    entry.completion(entry.status,json,package,issue,unsent);
 }
 - (void)revoke:(NSString *)token completion:(void (^)(BOOL))completion {
     if (!LMMatches(token,@"[A-Za-z0-9_-]{43}")) { if (completion) completion(NO); return; }
     [self request:@"/v1/auth/logout" body:@{} token:token binary:NO
-        completion:^(NSInteger status, NSDictionary *reply, NSData *package) {
+        completion:^(NSInteger status, NSDictionary *reply, NSData *package, NSString *problem, BOOL unsent) {
         if (completion) completion(status == 200 && LMBoolean(reply[@"ok"],YES));
     }];
 }
@@ -236,7 +289,7 @@ typedef void (^LMSignedResult)(NSDictionary *json, NSData *package, NSString *me
     LMAccountIdentity *owner = _identity;
     if (!owner) { completion(nil,nil,@"请先登录直播大师账号"); return; }
     [self request:path body:body token:owner.token binary:binary
-        completion:^(NSInteger status, NSDictionary *reply, NSData *package) {
+        completion:^(NSInteger status, NSDictionary *reply, NSData *package, NSString *problem, BOOL unsent) {
         [self expireIfNeeded];
         if (self.identity != owner) { completion(nil,nil,@"账号已变化，请重新操作"); return; }
         NSString *code = LMString(LMMap(reply[@"error"])[@"code"] ?: reply[@"code"]);
@@ -249,12 +302,11 @@ typedef void (^LMSignedResult)(NSDictionary *json, NSData *package, NSString *me
             completion(reply,package,@"");
             return;
         }
-        NSString *message = @"暂时无法连接官网，请检查网络后重试";
+        NSString *message = problem ?: @"暂时无法连接官网，请检查网络后重试";
         if (status == 403) message = [code isEqualToString:@"MEMBERSHIP_REQUIRED"] ?
             @"设备输出需要有效会员，请到会员中心查看" : @"当前账号没有使用权限";
         else if (status == 429) message = @"操作频繁，请稍后重试";
         else if (status == 404) message = @"官网暂未提供此服务";
-        else if (status == 200) message = @"官网返回的数据不完整";
         completion(nil,nil,message);
     }];
 }
@@ -392,11 +444,11 @@ static UIStackView *LMCard(NSArray<UIView *> *items) {
 @implementation LMAccountSheet {
     LMReceiverAccount *_client;
     UILabel *_name, *_binding, *_output, *_detail, *_notice;
-    UIButton *_action, *_secondary, *_manage, *_exit;
+    UIButton *_action, *_secondary, *_manage, *_exit, *_settings;
     NSString *_deviceCode;
     NSURL *_confirmationURL;
     NSDate *_pairExpires;
-    NSTimer *_timer, *_pairDeadline;
+    NSTimer *_timer, *_pairDeadline, *_cooldown;
     NSTimeInterval _interval, _nextPoll;
     NSUInteger _ticket, _refresh;
     BOOL _ownsPair, _polling, _checking, _closed, _leftForCenter;
@@ -462,12 +514,13 @@ static UIStackView *LMCard(NSArray<UIView *> *items) {
 
     _action = [self button:@"登录直播大师" symbol:nil action:@selector(login) primary:YES];
     _secondary = [self button:@"重新打开官网" symbol:@"safari" action:@selector(openConfirmation) primary:NO];
+    _settings = [self button:@"打开 App 设置" symbol:@"gearshape" action:@selector(openNetworkSettings) primary:NO];
     _notice = LMText(@"",14,UIFontWeightRegular,0xFFE2AF);
     _output = LMText(@"",15,UIFontWeightMedium,0xF1F9FB);
     _output.textAlignment = NSTextAlignmentCenter;
     _detail = LMText(@"",14,UIFontWeightRegular,0xBDD4DC);
     _detail.textAlignment = NSTextAlignmentCenter;
-    UIStackView *general = LMCard(@[profile,_output,_detail,_notice,_action,_secondary]);
+    UIStackView *general = LMCard(@[profile,_output,_detail,_notice,_action,_secondary,_settings]);
     [general setCustomSpacing:22 afterView:profile];
     general.backgroundColor = UIColor.clearColor;
     general.layer.borderColor = LMInk(0x165752).CGColor;
@@ -563,6 +616,7 @@ static UIStackView *LMCard(NSArray<UIView *> *items) {
     _name.text = _client.signedIn ? _client.displayName : @"直播大师";
     _binding.text = _client.signedIn ? @"官网账号已绑定" : @"设备输出会员";
     _exit.hidden = !_client.signedIn;
+    _settings.hidden = YES;
     _secondary.hidden = YES;
     _action.enabled = YES;
     _secondary.enabled = YES;
@@ -574,7 +628,7 @@ static UIStackView *LMCard(NSArray<UIView *> *items) {
         _output.text = @"登录后核验会员权益";
         _output.textColor = UIColor.whiteColor;
         _detail.text = @"";
-        [self updateAction:@"登录直播大师" symbol:nil];
+        [self updateWait];
     }
 }
 - (void)updateAction:(NSString *)title symbol:(NSString *)name {
@@ -603,7 +657,7 @@ static UIStackView *LMCard(NSArray<UIView *> *items) {
         page->_action.enabled = YES;
         [page updateAction:@"刷新会员权益" symbol:@"arrow.clockwise"];
         page->_output.textColor = LMInk(allowed ? 0x7CE5D5 : 0xF4BF7A);
-        page->_output.text = allowed ? @"设备输出可用" : @"设备输出未获授权";
+        page->_output.text = allowed ? @"设备输出可用" : ([message containsString:@"有效会员"] ? @"设备输出需要会员" : @"未能确认会员权益");
         page->_detail.text = allowed ? @"每次开始接收时会重新核验。当前传输不受刷新影响。" : message;
     }];
 }
@@ -665,14 +719,46 @@ static UIStackView *LMCard(NSArray<UIView *> *items) {
     [self renderAccount];
     [self notice:message];
 }
+- (void)openNetworkSettings {
+    if (_closed || _ownsPair) return;
+    [UIApplication.sharedApplication openURL:[NSURL URLWithString:UIApplicationOpenSettingsURLString]
+        options:@{} completionHandler:nil];
+}
+- (void)updateWait {
+    [_cooldown invalidate];
+    _cooldown = nil;
+    if (_closed || _ownsPair || _client.signedIn) return;
+    NSTimeInterval left = _client.startUncertainUntil.timeIntervalSinceNow;
+    if (left <= 0) {
+        _action.enabled = YES;
+        [self updateAction:@"登录直播大师" symbol:nil];
+        if (_client.startUncertainUntil) {
+            _client.startUncertainUntil = nil;
+            _client.startFailure = nil;
+            [self notice:@"等待已结束，可重新申请登录。"];
+        }
+        return;
+    }
+    _action.enabled = NO;
+    [self notice:_client.startFailure ?: @"登录申请尚未确认，等待本次申请过期。"];
+    NSInteger seconds = (NSInteger)ceil(left);
+    [self updateAction:[NSString stringWithFormat:@"%ld:%02ld 后可重新登录",(long)(seconds/60),(long)(seconds%60)] symbol:@"clock"];
+    __weak typeof(self) weak = self;
+    _cooldown = [NSTimer scheduledTimerWithTimeInterval:MIN(1.0,left) repeats:NO block:^(NSTimer *timer) {
+        [weak updateWait];
+    }];
+}
 - (void)login {
     if (_closed) return;
-    if (_ownsPair) { [self endPair:@"已取消本次登录"]; return; }
+    if (_ownsPair) {
+        [self endPair:_client.startUncertainUntil ? @"已停止等待。官网仍可能收到刚才的申请，请勿重复提交。" : @"已取消本次登录"];
+        return;
+    }
     [_client expireIfNeeded];
     if (_client.signedIn) { [self refreshAccess]; return; }
     if (_client.pairing) { [self notice:@"另一处登录正在等待确认"]; return; }
     if (_client.startUncertainUntil.timeIntervalSinceNow > 0) {
-        [self notice:@"上一次申请结果未知，请稍后再试"]; return;
+        [self updateWait]; return;
     }
     _client.pairing = YES;
     _ownsPair = YES;
@@ -680,12 +766,50 @@ static UIStackView *LMCard(NSArray<UIView *> *items) {
     _ticket = _client.generation;
     NSUInteger ticket = _ticket;
     _manage.enabled = NO;
-    _binding.text = @"正在连接官网";
-    [self notice:@"请在浏览器中核对账号并确认登录，然后返回这里。"];
+    _settings.hidden = YES;
+    _binding.text = @"正在检查官网连接";
+    [self notice:@""];
     [self updateAction:@"取消登录" symbol:@"xmark"];
     __weak typeof(self) weak = self;
-    [_client request:@"/v1/account/pair/start" body:@{} token:nil binary:NO
-        completion:^(NSInteger status, NSDictionary *reply, NSData *package) {
+    // A read-only check distinguishes an unreachable account service from an
+    // ambiguous write. No retry, request logging, or alternate login endpoint.
+    [_client request:@"/v1/account/bootstrap" body:nil token:nil binary:NO
+        completion:^(NSInteger status, NSDictionary *reply, NSData *package, NSString *problem, BOOL unsent) {
+        LMAccountSheet *page = weak;
+        if (![page current:ticket]) return;
+        if (status != 200 || !LMBoolean(reply[@"enabled"],YES) ||
+            ![LMString(reply[@"portalUrl"]) isEqualToString:[LMOrigin stringByAppendingString:@"/account/"]]) {
+            NSString *reason = problem ?: @"官网账户服务配置不匹配";
+            [page endPair:[reason stringByAppendingString:@"。尚未提交登录申请，可在检查网络后重试。"]];
+            page->_settings.hidden = status != 0;
+            return;
+        }
+        if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
+            [page endPair:@"已暂停，尚未提交登录申请。请在此页面重新点登录。"];
+            return;
+        }
+        [page createPair:ticket];
+    }];
+}
+- (void)createPair:(NSUInteger)ticket {
+    if (![self current:ticket]) return;
+    _binding.text = @"正在申请登录";
+    __weak typeof(self) weak = self;
+    LMReceiverAccount *client = _client;
+    // A late reply after cancelling must not take ownership of a new sheet.
+    client.startUncertainUntil = [NSDate dateWithTimeIntervalSinceNow:300];
+    client.startFailure = @"登录申请已发出，正在等待官网确认。";
+    [client request:@"/v1/account/pair/start" body:@{} token:nil binary:NO
+        completion:^(NSInteger status, NSDictionary *reply, NSData *package, NSString *problem, BOOL unsent) {
+        if (client.generation != ticket) return;
+        BOOL uncertain = !unsent && (status == 0 || status >= 500 || (status == 200 && !reply));
+        if (uncertain) {
+            client.startFailure = [(problem ?: @"官网未确认本次申请") stringByAppendingString:@"。为避免重复申请，请等倒计时结束。"];
+            client.startUncertainUntil = [NSDate dateWithTimeIntervalSinceNow:300];
+        } else {
+            client.startUncertainUntil = nil;
+            client.startFailure = nil;
+        }
         LMAccountSheet *page = weak;
         if (![page current:ticket]) return;
         NSString *user = LMString(reply[@"userCode"]);
@@ -696,9 +820,11 @@ static UIStackView *LMCard(NSArray<UIView *> *items) {
             !LMMatches(user,@"[0-9A-F]{10}") || ![LMString(reply[@"verificationUri"]) isEqualToString:expected] ||
             expires.timeIntervalSinceNow <= 0 || expires.timeIntervalSinceNow > 900 ||
             !LMNumber(interval) || interval.doubleValue < 1 || interval.doubleValue > 60) {
-            BOOL unknown = status == 0 || status >= 500;
-            if (unknown) page->_client.startUncertainUntil = [NSDate dateWithTimeIntervalSinceNow:300];
-            [page endPair:unknown ? @"官网未确认登录申请，请在 5 分钟后重试" : @"无法创建官网登录，请稍后重试"];
+            NSString *reason = client.startFailure ?: problem;
+            if (!reason && expires && (expires.timeIntervalSinceNow <= 0 || expires.timeIntervalSinceNow > 900))
+                reason = @"登录时间无效，请核对手机日期和时间";
+            [page endPair:reason ?: @"官网登录回执无效，请检查 App 版本"];
+            page->_settings.hidden = status != 0;
             return;
         }
         page->_deviceCode = [reply[@"deviceCode"] copy];
@@ -712,6 +838,7 @@ static UIStackView *LMCard(NSArray<UIView *> *items) {
         page->_interval = MAX(3.0, interval.doubleValue);
         page->_nextPoll = NSProcessInfo.processInfo.systemUptime + page->_interval;
         page->_binding.text = @"等待官网确认";
+        [page notice:@"如果只看到网站首页，请先登录官网，再回这里点「重新打开官网」确认绑定。"];
         page->_output.text = @"请在官网确认本次登录";
         page->_secondary.hidden = NO;
         if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) [page openConfirmation];
@@ -738,6 +865,7 @@ static UIStackView *LMCard(NSArray<UIView *> *items) {
     if (_closed) return;
     [_client expireIfNeeded];
     if (_leftForCenter) { _leftForCenter = NO; [self refreshAccess]; }
+    if (!_ownsPair && !_client.signedIn && _client.startUncertainUntil) [self updateWait];
     if (_deviceCode) [self schedulePoll];
 }
 - (void)schedulePoll {
@@ -764,7 +892,7 @@ static UIStackView *LMCard(NSArray<UIView *> *items) {
     __weak typeof(self) weak = self;
     LMReceiverAccount *client = _client;
     [client request:@"/v1/account/pair/poll" body:@{@"deviceCode":_deviceCode} token:nil binary:NO
-        completion:^(NSInteger status, NSDictionary *reply, NSData *package) {
+        completion:^(NSInteger status, NSDictionary *reply, NSData *package, NSString *problem, BOOL unsent) {
         LMAccountSheet *page = weak;
         NSString *state = LMString(reply[@"status"]);
         NSDictionary *session = LMMap(reply[@"session"]);
@@ -779,7 +907,7 @@ static UIStackView *LMCard(NSArray<UIView *> *items) {
         page->_secondary.enabled = YES;
         page->_nextPoll = NSProcessInfo.processInfo.systemUptime + page->_interval;
         if (status == 200 && [state isEqualToString:@"pending"]) {
-            [page notice:@"请在官网完成登录并确认绑定，然后返回这里。"];
+            [page notice:@"如果官网只显示首页，登录后回这里点「重新打开官网」，再确认绑定。"];
             [page schedulePoll];
             return;
         }
@@ -790,7 +918,7 @@ static UIStackView *LMCard(NSArray<UIView *> *items) {
         NSDate *expiry = LMDate(session[@"expiresAt"]);
         if (!approved || !LMMatches(user[@"id"],@"[a-zA-Z0-9_-]{1,128}") || expiry.timeIntervalSinceNow <= 0) {
             if (approved) [client revoke:token completion:nil];
-            [page endPair:@"未取得有效登录回执，请返回官网核对后重新登录"];
+            [page endPair:problem ?: @"未取得有效登录回执，请返回官网核对后重新登录"];
             return;
         }
         LMAccountIdentity *identity = [LMAccountIdentity new];
@@ -805,6 +933,8 @@ static UIStackView *LMCard(NSArray<UIView *> *items) {
 }
 - (void)finish {
     _closed = YES;
+    [_cooldown invalidate];
+    _cooldown = nil;
     [self clearPair];
     [NSNotificationCenter.defaultCenter removeObserver:self];
 }
