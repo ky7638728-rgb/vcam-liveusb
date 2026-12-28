@@ -63,7 +63,7 @@ jobs:
           }
           cat build/dependencies.txt
           for n in crypto ssl srt avcodec avformat avutil swresample; do
-            lipo -verify_arch arm64 "deps/install/lib/lib$n.a"
+            lipo "deps/install/lib/lib$n.a" -verify_arch arm64
           done
 
       - name: Save verified dependencies
@@ -118,7 +118,7 @@ jobs:
           test "$(plutil -extract CFBundleDisplayName raw "$APP/Info.plist")" = '直播大师'
           test "$(plutil -extract CFBundleShortVersionString raw "$APP/Info.plist")" = 0.1.1
           test -s "$APP/Assets.car"
-          lipo -verify_arch arm64 "$APP/USBPlayer"
+          lipo "$APP/USBPlayer" -verify_arch arm64
           otool -L "$APP/USBPlayer"
           unzip -tq VCamUSB.ipa
           shasum -a 256 VCamUSB.ipa | tee SHA256.txt
