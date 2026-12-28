@@ -116,7 +116,9 @@ jobs:
           plutil -lint "$APP/Info.plist"
           test "$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")" = studio.livemaster.VCamUSB
           test "$(plutil -extract CFBundleDisplayName raw "$APP/Info.plist")" = '直播大师'
-          test "$(plutil -extract CFBundleShortVersionString raw "$APP/Info.plist")" = 0.1.1
+          test "$(plutil -extract CFBundleShortVersionString raw "$APP/Info.plist")" = 0.1.2
+          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 3
+          test -n "$(plutil -extract NSLocalNetworkUsageDescription raw "$APP/Info.plist")"
           test -s "$APP/Assets.car"
           lipo "$APP/USBPlayer" -verify_arch arm64
           otool -L "$APP/USBPlayer"

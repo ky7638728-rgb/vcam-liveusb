@@ -3,6 +3,51 @@
 #import "LMOBSReceiver.h"
 #import "LMBackgroundAudioKeepAlive.h"
 #import "LMSuspensionAssertion.h"
+#include <arpa/inet.h>
+#include <errno.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+// TN3179: receiving UDP unicast alone need not request Local Network access.
+// On a foreground LAN action, connect a temporary datagram socket on the
+// local subnet. No payload is sent. Success does not prove user consent.
+static NSString *LMPrepareLANAccess(void) {
+    if (UIApplication.sharedApplication.applicationState!=UIApplicationStateActive) return nil;
+    struct ifaddrs *list=NULL;
+    if (getifaddrs(&list)!=0) return @"请检查 Wi-Fi 连接";
+    NSString *hint=@"未检测到局域网 IPv4，请检查 Wi-Fi";
+    for (const struct ifaddrs *it=list; it; it=it->ifa_next) {
+        if (!it->ifa_addr || !it->ifa_netmask || !it->ifa_name ||
+            it->ifa_addr->sa_family!=AF_INET || strncmp(it->ifa_name,"en",2)!=0 ||
+            !(it->ifa_flags & IFF_UP) || (it->ifa_flags & (IFF_LOOPBACK|IFF_POINTOPOINT))) continue;
+        uint32_t local=ntohl(((const struct sockaddr_in *)it->ifa_addr)->sin_addr.s_addr);
+        uint32_t mask=ntohl(((const struct sockaddr_in *)it->ifa_netmask)->sin_addr.s_addr);
+        if (!local || !mask || ~mask<3u) continue;
+        uint32_t peer=(local & mask) | ((local & ~mask)==1u ? 2u : 1u);
+        struct sockaddr_in dst={0};
+        dst.sin_len=sizeof(dst);
+        dst.sin_family=AF_INET;
+        dst.sin_addr.s_addr=htonl(peer);
+        dst.sin_port=htons(9);
+        int fd=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);
+        if (fd<0) {hint=@"无法检查本地网络，请重新接收";break;}
+        int rc=connect(fd,(const struct sockaddr *)&dst,sizeof(dst));
+        int status=rc==0 ? 0 : errno;
+        close(fd);
+        if (status==EACCES || status==EPERM)
+            hint=@"请在设置中允许直播大师访问本地网络";
+        else if (status!=0)
+            hint=@"请检查 Wi-Fi 和本地网络权限";
+        else
+            hint=nil;
+        break;
+    }
+    freeifaddrs(list);
+    return hint;
+}
 
 @interface LMUSBPlayerViewController ()
 - (UIButton *)button:(NSString *)name selector:(SEL)action;
@@ -28,6 +73,7 @@
     UISegmentedControl *_routes;
     UIButton *_obsSetup;
     NSString *_srtSecret;
+    NSString *_lanHint;
     NSUInteger _srtPort;
     UILabel *_stats;
     UIButton *_toggle;
@@ -175,6 +221,8 @@
 }
 - (void)active:(NSNotification *)note {
     if (!_player) return;
+    if (_routes.selectedSegmentIndex==1 && !_player.usb.authenticated)
+        _lanHint=LMPrepareLANAccess();
     if (_virtualOn && !_suspension.isRunning && !_keepAlive.isRunning) [self prepareBackgroundExecution];
     [_player setPreviewActive:YES];
     [self updatePanel];
@@ -219,8 +267,9 @@
     [self updatePanel];
 }
 - (void)selectRoute {
+    _lanHint=_routes.selectedSegmentIndex==1 ? LMPrepareLANAccess() : nil;
     if(!_player){
-        _stats.text=_routes.selectedSegmentIndex?@"点击开始后等待 OBS 局域网连接":@"点击开始后使用电脑转发器配对";
+        _stats.text=_routes.selectedSegmentIndex?(_lanHint ?: @"请允许本地网络访问，再点开始接收"):@"点击开始后使用电脑转发器配对";
         return;
     }
     LMOBSReceiver *input=(LMOBSReceiver *)_player.usb;
@@ -263,6 +312,7 @@
 - (void)toggle {
     if (_player) {[self finish:@"已停止"];return;}
     if (!_visible || UIApplication.sharedApplication.applicationState!=UIApplicationStateActive) return;
+    _lanHint=_routes.selectedSegmentIndex==1 ? LMPrepareLANAccess() : nil;
     NSError *error=nil;
     AVAudioSession *session=AVAudioSession.sharedInstance;
     // Mixing avoids interrupting the camera/audio app that will be in front while
@@ -294,6 +344,8 @@
         [self finish:@"视频渲染失败，请重新连接"];return;
     }
     NSMutableString *text=[[_player statistics] mutableCopy];
+    if (_routes.selectedSegmentIndex==1 && !_player.usb.authenticated)
+        [text appendFormat:@"\n%@",_lanHint ?: @"若无法连接，请检查「设置 → 隐私与安全性 → 本地网络」"];
     NSString *background=[self backgroundStatus];
     if (background.length) [text appendFormat:@"\n%@",background];
     if (_player.isVirtualCameraEnabled && _player.display.status==AVQueuedSampleBufferRenderingStatusFailed) {
@@ -308,7 +360,7 @@
     [self stopBackgroundExecution];
     UIApplication.sharedApplication.idleTimerDisabled=_previousIdle;
     [AVAudioSession.sharedInstance setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:NULL];
-    _srtSecret=nil;_obsSetup.hidden=NO;
+    _srtSecret=nil;_lanHint=nil;_obsSetup.hidden=NO;
     [_obsSetup setTitle:[NSString stringWithFormat:@"局域网设置 · %lu",(unsigned long)_srtPort] forState:UIControlStateNormal];
     _stats.text=message;_panel.hidden=NO;
     [_toggle setTitle:@"重新接收" forState:UIControlStateNormal];

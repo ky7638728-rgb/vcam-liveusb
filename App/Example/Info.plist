@@ -21,7 +21,7 @@
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>通过局域网接收电脑 OBS 的节目画面和混音</string>
+	<string>允许直播大师与同一局域网内的电脑建立连接，接收 OBS 的实时画面和混音。</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>
