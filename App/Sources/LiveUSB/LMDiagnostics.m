@@ -186,6 +186,7 @@ static NSDictionary *LMAllowedRow(NSDictionary *row){
         [self signal:YES present:[event isEqual:@"video"]];return;
     }
     if([event isEqual:@"audio"] || [event isEqual:@"audio_lost"]){
+        if([snapshot[@"audioEnabled"] isEqual:@NO]){_audioState=0;return;}
         [self signal:NO present:[event isEqual:@"audio"]];return;
     }
     if([event isEqual:@"stream"])_lastProgress=CACurrentMediaTime();
@@ -198,7 +199,9 @@ static NSDictionary *LMAllowedRow(NSDictionary *row){
     BOOL receiving=[snapshot[@"phase"] isEqual:@"receiving"];
     if(receiving || [snapshot[@"phase"] isEqual:@"stream"]){
         BOOL video=[snapshot[@"video"] boolValue],audio=[snapshot[@"audio"] boolValue];
-        [self signal:YES present:video];[self signal:NO present:audio];
+        [self signal:YES present:video];
+        if([snapshot[@"audioEnabled"] isEqual:@NO])_audioState=0;
+        else [self signal:NO present:audio];
         double now=CACurrentMediaTime();
         if(receiving && (video||audio) && now-_lastProgress>=30){
             _lastProgress=now;[self append:@"progress" code:0];

@@ -19,6 +19,9 @@ typedef void (^VILUSBClosed)(VILUSBReceiver *, NSString *);
 @property(atomic, readonly) NSUInteger failedPairAttempts;
 // Setting this requires an OBS MPEG-TS peer. Legacy test-pattern sends are rejected.
 @property(nonatomic, copy) BOOL (^onOBSTransport)(NSData *);
+// Set before start to offer obs-audio-control-v1. Called on the USB queue
+// only for a paired OBS peer. The caller validates its own session token.
+@property(nonatomic, copy) void (^onAudioControl)(NSString *message);
 @property(nonatomic, copy) VILUSBReady onReady;
 @property(nonatomic, copy) VILUSBImage onPNG;
 @property(nonatomic, copy) VILUSBImage onH264;
@@ -36,4 +39,7 @@ typedef void (^VILUSBClosed)(VILUSBReceiver *, NSString *);
 - (void)setPresentationSuspended:(BOOL)suspended revision:(NSUInteger)revision;
 // Status contains only bounded, non-private counters, dimensions, and fixed errors.
 - (void)sendStatus:(NSDictionary *)status;
+// Queue one 1–128 byte ASCII control line for the current peer only.
+// No persistence, logging, or replay on reconnect.
+- (void)sendAudioControl:(NSString *)message;
 @end

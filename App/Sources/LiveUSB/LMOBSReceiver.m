@@ -8,6 +8,8 @@
 #include <errno.h>
 #include <unistd.h>
 #import "LMOBSClock.h"
+#import "LMAudioRemote.h"
+#import "LMSRTListener.h"
 
 // Per-attempt FIFO. USB callbacks never block waiting for FFmpeg.
 @interface LMTSBuffer : NSObject
@@ -61,7 +63,13 @@
 static int LMRead(void *opaque,uint8_t *bytes,int size){
     @autoreleasepool { return [(__bridge LMTSBuffer *)opaque read:bytes length:size]; }
 }
-@interface LMOBSAttempt : NSObject
+static int LMReadSRT(void *opaque,uint8_t *bytes,int size){
+    @autoreleasepool { return [(__bridge LMSRTListener *)opaque read:bytes size:size]; }
+}
+@interface LMOBSAttempt : NSObject {
+@public
+    LMAudioRemote control; // accessed only under the LMOBSReceiver lock
+}
 @property(nonatomic) LMOBSRoute route;
 @property(nonatomic) NSUInteger port;
 @property(nonatomic,copy) NSString *secret,*peer;
@@ -112,13 +120,14 @@ static int LMInterrupt(void *opaque) {
     NSString *_phase,*_lastStage;
     int _lastError;
     BOOL _videoLive,_audioLive;
+    BOOL _transmitAudio;
     int _playoutMS;
     LMOBSClock _timing;
     BOOL _needIDR;
 }
 - (instancetype)initWithPort:(uint16_t)port {
     if((self=[super initWithPort:port])){
-        _usbPort=port;_srtPort=9000;
+        _usbPort=port;_srtPort=9000;_transmitAudio=YES;
         // A quick Stop / Start may create a second controller before the
         // previous SRT socket has returned from an interrupted read.
         static dispatch_queue_t queue;
@@ -130,6 +139,39 @@ static int LMInterrupt(void *opaque) {
 }
 - (BOOL)supportsAVSync {return YES;}
 - (BOOL)authenticated {return self.receiving;}
+- (BOOL)transmitAudio {
+    @synchronized(self){return _transmitAudio;}
+}
+- (NSData *)exchangeAudio:(NSData *)line attempt:(LMOBSAttempt *)a {
+    @synchronized(self){
+        if(!a || a!=_active || a.cancelled || !a.connected)return nil;
+        double now=CACurrentMediaTime();
+        if(line){
+            int event=LMAudioMessage(&a->control,(const char *)line.bytes,line.length,now);
+            if(!event)return nil;
+            if(a.route==LMOBSLAN && !a.sawMedia)a.deadline=now+5;
+            if(event==2)return nil;
+        }
+        char out[80];
+        int n=LMAudioCommand(&a->control,now,out);
+        return n>0?[NSData dataWithBytes:out length:(NSUInteger)n]:nil;
+    }
+}
+- (void)sendUSBSelection:(LMOBSAttempt *)a message:(NSData *)line {
+    NSData *reply=[self exchangeAudio:line attempt:a];
+    if(reply.length)[a.wire sendAudioControl:[[NSString alloc] initWithData:reply encoding:NSASCIIStringEncoding]];
+}
+- (void)setTransmitAudio:(BOOL)enabled {
+    LMOBSAttempt *a=nil;
+    @synchronized(self){
+        if(enabled==_transmitAudio)return;
+        _transmitAudio=enabled;
+        _audioLive=NO;self.lastAudio=0;
+        a=_active;
+        if(a)LMAudioSelect(&a->control,enabled);
+    }
+    if(a.wire)[self sendUSBSelection:a message:nil];
+}
 - (NSString *)pairCode {
     @synchronized(self){return _active.wire.pairCode?:@"";}
 }
@@ -160,8 +202,12 @@ static int LMInterrupt(void *opaque) {
 }
 - (NSDictionary *)inputSnapshot {
     @synchronized(self){
-        [self expireSignals:CACurrentMediaTime()];
+        double now=CACurrentMediaTime();
+        [self expireSignals:now];
+        BOOL remote=_active && _active.connected && !_active.cancelled && _active->control.token[0];
+        BOOL confirmed=remote && LMAudioConfirmed(&_active->control,now);
         return @{@"phase":_phase?:@"waiting",@"video":@(_videoLive),@"audio":@(_audioLive),
+                 @"audioEnabled":@(_transmitAudio),@"audioRemote":@(remote),@"audioConfirmed":@(confirmed),
                  @"videos":@(_attemptVideos),@"audios":@(_attemptAudios),@"retries":@(_retries),
                  @"error":@(_lastError),@"stage":_lastStage?:@"",
                  @"playoutMS":@(self.receiving?_playoutMS:0)};
@@ -218,6 +264,7 @@ static int LMInterrupt(void *opaque) {
         @synchronized(self){
             if(!_started || ticket!=_ticket)return;
             _active=a;a.route=_route;a.port=_srtPort;
+            LMAudioSelect(&a->control,_transmitAudio);
             if(a.route==LMOBSLAN){a.secret=_password;a.peer=self.callerAddress;}
             self.lastVideo=self.lastAudio=0;
             _attemptVideos=_attemptAudios=0;
@@ -238,6 +285,7 @@ static int LMInterrupt(void *opaque) {
                 [self emitInput:_lastStage code:_lastError];
             }
             if(a.connected)[self emitInput:@"disconnected" code:a.errorCode];
+            a.connected=NO;
             if(a.fatal){
                 _phase=@"error";
                 self.inputStatus=a.wire.failedPairAttempts>=5?@"USB 配对失败次数过多，请手动重试":@"OBS 输入异常，请核对格式后重试";
@@ -259,6 +307,9 @@ static int LMInterrupt(void *opaque) {
     __weak LMOBSReceiver *owner=self;
     __weak LMOBSAttempt *attempt=a;
     wire.onReady=^(VILUSBReceiver *u,NSDictionary *identity){[owner connectedAttempt:attempt];};
+    wire.onAudioControl=^(NSString *message){
+        [owner sendUSBSelection:attempt message:[message dataUsingEncoding:NSASCIIStringEncoding]];
+    };
     wire.onOBSTransport=^BOOL(NSData *piece){return [buffer append:piece];};
     wire.onClosed=^(VILUSBReceiver *u,NSString *reason){[buffer finish:reason];};
     @synchronized(self){
@@ -283,6 +334,8 @@ static int LMInterrupt(void *opaque) {
         double now=CACurrentMediaTime();
         if(self.receiving){
             if(now-self.lastVideo>2)return [label stringByAppendingString:@" · 等待画面"];
+            if(!_transmitAudio)return [label stringByAppendingString:
+                LMAudioConfirmed(&a->control,now)?@" · 仅画面":@" · 手机已静音"];
             return [label stringByAppendingString:now-self.lastAudio>2?@" · 等待声音":@" · 音画接收中"];
         }
         if(a.wire.authenticated)return @"USB 已配对 · 等待 OBS 关键帧";
@@ -294,7 +347,7 @@ static int LMInterrupt(void *opaque) {
     double due=LMDue(&_timing,pts),now=CACurrentMediaTime();
     if(!LMAudioInWindow(&_timing,due,now,pcm.length))return;
     @synchronized(self){
-        if(_active!=a || a.cancelled || !self.receiving || a.fifo.reason)return;
+        if(_active!=a || a.cancelled || !self.receiving || a.fifo.reason || !_transmitAudio)return;
         if(self.onTimedPCM)self.onTimedPCM(self,pcm,++_audios,due);
         self.lastAudio=now;_audioLive=YES;
         if(++_attemptAudios==1)[self emitInput:@"audio" code:0];
@@ -341,12 +394,16 @@ static int LMInterrupt(void *opaque) {
 - (void)readAttempt:(LMOBSAttempt *)a {
     BOOL usb=a.route==LMOBSUSB;
     if(a.cancelled || (usb && ![self openUSB:a]))return;
+    LMSRTListener *listener=!usb && !a.peer.length?[LMSRTListener new]:nil;
+    __weak LMOBSReceiver *owner=self;
+    __weak LMOBSAttempt *attempt=a;
     AVIOContext *io=NULL;
     AVFormatContext *f=avformat_alloc_context();
     AVPacket *p=av_packet_alloc();
     AVDictionary *opts=NULL;
     LMAACInput *audio=nil;
     int vi=-1,ai=-1;
+    uint32_t audioRevision=0;
     NSString *stage=usb?@"usb_error":@"open_error";
     int result=AVERROR(ENOMEM);
     if(!f||!p){a.fatal=YES;goto cleanup;}
@@ -354,18 +411,31 @@ static int LMInterrupt(void *opaque) {
     // The LAN input is already known to be MPEG-TS. Bound header read-ahead
     // so the initial clock anchor is not set from a long backlogged burst.
     f->probesize=usb?1024*1024:64*1024;f->max_analyze_duration=1000000;f->max_streams=16;
-    if(usb){
+    if(listener){
+        listener.interrupted=^BOOL{
+            LMOBSAttempt *current=attempt;
+            return !current || LMInterrupt((__bridge void *)current);
+        };
+        listener.command=^NSData *(NSData *packet){
+            return [owner exchangeAudio:packet attempt:attempt];
+        };
+        result=[listener listenOn:a.port secret:a.secret];
+        if(result<0 || a.cancelled)goto cleanup;
+        [self connectedAttempt:a];
+        a.deadline=CACurrentMediaTime()+5;
+    }
+    if(usb || listener){
+        result=AVERROR(ENOMEM);
         uint8_t *buf=av_malloc(32768);
         if(!buf){a.fatal=YES;goto cleanup;}
-        io=avio_alloc_context(buf,32768,0,(__bridge void *)a.fifo,LMRead,NULL,NULL);
+        void *opaque=usb?(__bridge void *)a.fifo:(__bridge void *)listener;
+        io=avio_alloc_context(buf,32768,0,opaque,usb?LMRead:LMReadSRT,NULL,NULL);
         if(!io){av_free(buf);a.fatal=YES;goto cleanup;}
     }else{
         av_dict_set(&opts,"protocol_whitelist","srt",0);
         av_dict_set(&opts,"rw_timeout","3500000",0);
         if(a.secret.length)av_dict_set(&opts,"passphrase",a.secret.UTF8String,0);
-        NSString *url=a.peer.length
-          ? [NSString stringWithFormat:@"srt://%@:%lu?mode=caller&transtype=live&latency=%d&connect_timeout=3500",a.peer,(unsigned long)a.port,LMSRTLatencyUS]
-          : [NSString stringWithFormat:@"srt://0.0.0.0:%lu?mode=listener&transtype=live&latency=%d&listen_timeout=30000000",(unsigned long)a.port,LMSRTLatencyUS];
+        NSString *url=[NSString stringWithFormat:@"srt://%@:%lu?mode=caller&transtype=live&latency=%d&connect_timeout=3500",a.peer,(unsigned long)a.port,LMSRTLatencyUS];
         // This returns only after the SRT handshake. MPEG-TS probing can
         // still block if the sender connects without sending program data.
         result=avio_open2(&io,url.UTF8String,AVIO_FLAG_READ,&f->interrupt_callback,&opts);
@@ -409,7 +479,18 @@ static int LMInterrupt(void *opaque) {
         }else if(p->stream_index==vi&&codec==AV_CODEC_ID_H264){
             [self video:p stream:s audio:audio attempt:a];
         }else if(p->stream_index==ai&&codec==AV_CODEC_ID_AAC&&!_needIDR){
-            [audio decodePacket:p emit:^(NSData *pcm,double pts){[self audio:pcm pts:pts attempt:a];}];
+            uint32_t revision;
+            BOOL enabled;
+            @synchronized(self){revision=a->control.revision;enabled=_transmitAudio;}
+            if(audioRevision!=revision){
+                if(audioRevision)[audio reset];
+                audioRevision=revision;
+            }
+            if(enabled)[audio decodePacket:p emit:^(NSData *pcm,double pts){
+                @synchronized(self){
+                    if(a->control.revision==revision)[self audio:pcm pts:pts attempt:a];
+                }
+            }];
         }
         av_packet_unref(p);
     }
@@ -426,9 +507,10 @@ cleanup:
     av_packet_free(&p);
     if(f)avformat_close_input(&f);
     if(io){
-        if(usb){av_freep(&io->buffer);avio_context_free(&io);}
+        if(usb || listener){av_freep(&io->buffer);avio_context_free(&io);}
         else avio_closep(&io);
     }
+    [listener close];
     if(a.wire.failedPairAttempts>=5 || [a.fifo.reason isEqual:@"protocol-invalid"])a.fatal=YES;
 }
 @end

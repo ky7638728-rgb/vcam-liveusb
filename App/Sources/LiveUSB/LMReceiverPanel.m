@@ -179,7 +179,16 @@ static UIImage *TabImage(NSString *title,NSString *icon){
     _camera=[UISwitch new];_camera.onTintColor=Mint();_camera.accessibilityLabel=@"系统虚拟摄像头";
     UIStackView *cam=Group(@[Text(@"系统虚拟摄像头",16,UIFontWeightRegular,white),Flex(),_camera],NO,5);
     Inset(cam,16,10);
-    UIStackView *av=Group(@[signals,Line(),cam],YES,0);Panel(av);
+    _sendAudio=[UISwitch new];_sendAudio.onTintColor=Mint();
+    _sendAudio.accessibilityLabel=@"传输声音";
+    _sendAudio.accessibilityHint=@"控制电脑转发器是否向手机发送声音，画面继续传输";
+    _audioControlHint=Text(@"连接电脑转发器后生效",13,UIFontWeightRegular,muted);
+    UIStackView *soundText=Group(@[Text(@"传输声音",16,UIFontWeightRegular,white),_audioControlHint],YES,3);
+    [soundText setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [_sendAudio setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    UIStackView *sound=Group(@[soundText,_sendAudio],NO,12);
+    Inset(sound,16,10);
+    UIStackView *av=Group(@[signals,Line(),sound,Line(),cam],YES,0);Panel(av);
     _toggle=Button(@"开始接收",nil,17);_collapse=Button(@"  收起面板",@"chevron.down",17);
     for(UIButton *b in @[_toggle,_collapse]){
         b.layer.cornerRadius=13;b.layer.cornerCurve=kCACornerCurveContinuous;

@@ -19,6 +19,8 @@ static NSString * const VILUSBReconfigureCapability = @"video-reconfigure-v1";
 static NSString * const VILUSBVideoRecoveryCapability = @"video-keyframe-recovery-v1";
 static NSString * const VILUSBVideoWindowCapability = @"video-window-v1";
 static NSString * const VILUSBAVSyncCapability = @"av-sync-v1";
+static NSString * const VILUSBAudioControlCapability = @"obs-audio-control-v1";
+static const NSUInteger VILUSBAudioControlLimit = 128;
 static const uint32_t VILUSBMaxVideoFlowRevision = 0x3fffffff;
 static const NSUInteger VILMaxPNG = 128 * 1024 * 1024;
 static const NSUInteger VILMaxH264 = 8 * 1024 * 1024;
@@ -30,6 +32,16 @@ static NSData *VILUSBPacket(uint8_t type, uint32_t sequence, NSData *payload) {
     if (payload.length) [packet appendData:payload]; return packet;
 }
 static NSData *VILUSBJSON(NSDictionary *value) { return [NSJSONSerialization dataWithJSONObject:value options:0 error:nil]; }
+static BOOL VILUSBAudioControlValid(const uint8_t *bytes, NSUInteger length) {
+    if (!bytes || !length || length > VILUSBAudioControlLimit) return NO;
+    for (NSUInteger i = 0; i < length; ++i) {
+        uint8_t c = bytes[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == ' ' || c == '.' || c == '_' || c == '-') continue;
+        return NO;
+    }
+    return YES;
+}
 static BOOL VILUSBFiniteNumber(id value) {
     return [value isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)value)!=CFBooleanGetTypeID() && isfinite([value doubleValue]);
 }
@@ -145,6 +157,7 @@ static BOOL VILUSBRememberTrust(NSDictionary *trust) {
 @property(atomic, readwrite) BOOL supportsAVSync;
 @property(atomic) BOOL presentationSuspensionRequested;
 @property(atomic, readwrite) NSUInteger failedPairAttempts;
+@property(atomic, weak) VILUSBPeer *audioControlPeer;
 - (void)beginReconfigure:(VILUSBPeer *)peer;
 - (void)drainWindow:(VILUSBPeer *)peer;
 @end
@@ -210,6 +223,7 @@ static BOOL VILUSBRememberTrust(NSDictionary *trust) {
 }
 - (void)closePeer {
     VILTraceLog(@"USB peer close auth=%d",self.authenticated?1:0);
+    self.audioControlPeer = nil;
     VILUSBPeer *peer = _peer; _peer = nil; self.authenticated = NO;
     self.supportsVideoRecovery = NO; self.supportsAVSync=NO;
     if (peer.reader) { dispatch_source_cancel(peer.reader); peer.reader = nil; }
@@ -248,6 +262,18 @@ static BOOL VILUSBRememberTrust(NSDictionary *trust) {
         if (!data.length || data.length > 4096) return;
         NSString *error = [snapshot[@"error"] isKindOfClass:NSString.class] ? snapshot[@"error"] : @"";
         if (error.length) peer.videoError = error;
+        [self sendType:VILUSBStatus sequence:0 data:data peer:peer];
+    });
+}
+- (void)sendAudioControl:(NSString *)message {
+    // Capture the paired peer before enqueueing. A new connection on the
+    // same receiver must never inherit a command queued by an old one.
+    VILUSBPeer *peer = self.audioControlPeer;
+    if (!peer || ![message isKindOfClass:NSString.class] || message.length > VILUSBAudioControlLimit) return;
+    NSData *data = [message dataUsingEncoding:NSUTF8StringEncoding];
+    if (!VILUSBAudioControlValid(data.bytes, data.length)) return;
+    dispatch_async(_queue, ^{
+        if (peer != self->_peer || peer != self.audioControlPeer || !peer.ready) return;
         [self sendType:VILUSBStatus sequence:0 data:data peer:peer];
     });
 }
@@ -364,9 +390,12 @@ static BOOL VILUSBRememberTrust(NSDictionary *trust) {
             ![value[@"projectId"] isEqual:@"obs-relay"]) {
             [self error:@"obs-source-required" peer:peer]; [self closePeer]; return YES;
         }
+        BOOL audioControl = self.onAudioControl && [offers containsObject:VILUSBAudioControlCapability];
+        NSArray *capabilities = audioControl ? @[@"obs-mpegts-v1", VILUSBAudioControlCapability] : @[@"obs-mpegts-v1"];
         NSDictionary *ready=@{@"projectId":@"obs-relay", @"sessionId":value[@"sessionId"],
-            @"sourceVersion":version, @"quality":quality, @"capabilities":@[@"obs-mpegts-v1"]};
+            @"sourceVersion":version, @"quality":quality, @"capabilities":capabilities};
         peer.quality=quality; peer.ready=YES; self.authenticated=YES;
+        if (audioControl) self.audioControlPeer = peer;
         peer.lastPacketAt=NSProcessInfo.processInfo.systemUptime;
         [self sendType:VILUSBReadyPacket sequence:0 data:VILUSBJSON(ready) peer:peer];
         if (self.onReady) self.onReady(self,ready);
@@ -493,7 +522,9 @@ static BOOL VILUSBRememberTrust(NSDictionary *trust) {
             BOOL media = type==VILUSBTransport && sequence && sequence==peer.obsSequence+1 &&
                          length>=188 && length<=65424 && length%188==0;
             BOOL control = (type==VILUSBHeartbeatPacket || type==VILUSBClose) && !length && !sequence;
-            valid = valid && (media || control);
+            BOOL audioControl = type==VILUSBStatus && !sequence && length>0 && length<=VILUSBAudioControlLimit &&
+                                peer==self.audioControlPeer;
+            valid = valid && (media || control || audioControl);
         }
         else if (type == VILUSBPNG) valid = valid && [peer.quality[@"protocolVersion"] integerValue] == 2 && sequence > 0 && length >= 65 && length <= VILMaxPNG + 32;
         else if (type == VILUSBH264) valid = valid && [peer.quality[@"protocolVersion"] integerValue] == 3 && sequence > 0 && mediaLength >= 37 && mediaLength <= VILMaxH264 + 32;
@@ -508,6 +539,12 @@ static BOOL VILUSBRememberTrust(NSDictionary *trust) {
         if (type == VILUSBHello) { if (![self hello:payload peer:peer]) [self invalid:peer]; continue; }
         if (type == VILUSBClose) { [self end:@"disconnected"]; return; }
         peer.lastPacketAt = NSProcessInfo.processInfo.systemUptime;
+        if (type == VILUSBStatus) {
+            if (!VILUSBAudioControlValid(payload.bytes, payload.length)) { [self invalid:peer]; return; }
+            NSString *message = [[NSString alloc] initWithData:payload encoding:NSUTF8StringEncoding];
+            if (self.onAudioControl) self.onAudioControl(message);
+            continue;
+        }
         if (type == VILUSBTransport) {
             const uint8_t *ts=payload.bytes;
             for (NSUInteger i=0;i<length;i+=188) if (ts[i]!=0x47) { [self invalid:peer]; return; }

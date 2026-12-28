@@ -11,5 +11,6 @@
 - (BOOL)start;
 - (void)stop;
 - (void)setPreviewActive:(BOOL)previewActive;
+- (void)setTransmitAudio:(BOOL)enabled;
 - (NSString *)statistics;
 @end

@@ -235,6 +235,14 @@ static CMSampleBufferRef LMPacket(NSData *data, CMFormatDescriptionRef fmt,
         return YES;
     }
 }
+- (void)setTransmitAudio:(BOOL)enabled {
+    // Stop new PCM callbacks before flushing the pending samples. The
+    // shared clock and video renderer stay attached throughout.
+    if(!enabled)_sound.muted=YES;
+    [(LMOBSReceiver *)_usb setTransmitAudio:enabled];
+    if(!enabled)[_sound flush];
+    else _sound.muted=NO;
+}
 - (void)audio:(NSData *)pcm due:(double)due {
     if (self.failure.length) return;
     double ahead=due-CACurrentMediaTime();

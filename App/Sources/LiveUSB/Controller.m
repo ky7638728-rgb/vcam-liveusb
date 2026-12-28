@@ -103,6 +103,8 @@ static NSString *LMIPv4(NSString *peer) {
     press.cancelsTouchesInView=NO;[self.view addGestureRecognizer:press];
     _panel=[[LMReceiverPanel alloc] initWithFrame:CGRectZero];
     _panel.camera.on=_virtualOn;
+    NSNumber *savedSound=[NSUserDefaults.standardUserDefaults objectForKey:@"studio.receiver.transmitAudio"];
+    _panel.sendAudio.on=savedSound?savedSound.boolValue:YES;
     _panel.translatesAutoresizingMaskIntoConstraints=NO;[self.view addSubview:_panel];
     [NSLayoutConstraint activateConstraints:@[
         [_panel.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
@@ -118,6 +120,7 @@ static NSString *LMIPv4(NSString *peer) {
     [_panel.settings addTarget:self action:@selector(configureSRT) forControlEvents:UIControlEventTouchUpInside];
     [_panel.addressCopy addTarget:self action:@selector(addressCopy) forControlEvents:UIControlEventTouchUpInside];
     [_panel.camera addTarget:self action:@selector(toggleVirtual) forControlEvents:UIControlEventValueChanged];
+    [_panel.sendAudio addTarget:self action:@selector(toggleSound) forControlEvents:UIControlEventValueChanged];
     NSNotificationCenter *center=NSNotificationCenter.defaultCenter;
     [center addObserver:self selector:@selector(inactive:) name:UIApplicationWillResignActiveNotification object:nil];
     [center addObserver:self selector:@selector(active:) name:UIApplicationDidBecomeActiveNotification object:nil];
@@ -266,6 +269,12 @@ static NSString *LMIPv4(NSString *peer) {
     }
 }
 - (void)hide { if (_player) _panel.hidden=YES; }
+- (void)toggleSound {
+    BOOL enabled=_panel.sendAudio.isOn;
+    [_player setTransmitAudio:enabled];
+    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:@"studio.receiver.transmitAudio"];
+    [self updatePanel];
+}
 - (void)toggleVirtual {
     _virtualOn=_panel.camera.isOn;
     if (!_player)return;
@@ -305,10 +314,10 @@ static NSString *LMIPv4(NSString *peer) {
     _ip=LMIPv4(_pc);
     NSString *url=[NSString stringWithFormat:@"srt://%@:%lu?mode=%@&transtype=live&latency=%d",_pc.length?_pc:(_ip?:@"手机IP"),(unsigned long)_srtPort,_pc.length?@"listener":@"caller",LMSRTLatencyUS];
     if(_player){
-        NSString *hint=[NSString stringWithFormat:@"电脑 OBS 的自定义服务器\n%@\n\n%@\n调整连接方式或端口前，请先停止接收。",url,_srtSecret.length?@"两端须使用同一个临时密码。":@"未设置密码，仅在可信网络使用。"];
+        NSString *hint=[NSString stringWithFormat:@"遥控声音请使用新版电脑转发器。OBS 推到电脑本机\nsrt://127.0.0.1:9100?mode=caller&latency=120000&pkt_size=1316\n\n直接推到手机不支持遥控\n%@\n\n%@\n调整连接方式或端口前，请先停止接收。",url,_srtSecret.length?@"两端须使用同一个临时密码。":@"未设置密码，仅在可信网络使用。"];
         [self note:@"当前连接设置" detail:hint];return;
     }
-    UIAlertController *a=[UIAlertController alertControllerWithTitle:@"局域网设置" message:@"默认由电脑连接手机。若要手机主动连接，请在第三栏填同一局域网的电脑 IPv4，并让 OBS 使用 listener 模式。密码仅保留到停止接收。" preferredStyle:UIAlertControllerStyleAlert];
+    UIAlertController *a=[UIAlertController alertControllerWithTitle:@"局域网设置" message:@"使用电脑转发器遥控声音时，第三栏留空。若要手机主动直连 OBS，请填同一局域网的电脑 IPv4，并让 OBS 使用 listener 模式。密码仅保留到停止接收。" preferredStyle:UIAlertControllerStyleAlert];
     [a addTextFieldWithConfigurationHandler:^(UITextField *f){
         f.text=@(self->_srtPort).stringValue;f.placeholder=@"SRT 端口 1024–65535";f.keyboardType=UIKeyboardTypeNumberPad;
     }];
@@ -372,6 +381,7 @@ static NSString *LMIPv4(NSString *peer) {
     _previousIdle=UIApplication.sharedApplication.idleTimerDisabled;
     UIApplication.sharedApplication.idleTimerDisabled=YES;
     _player=[LMPlayer new];
+    [_player setTransmitAudio:_panel.sendAudio.isOn];
     LMOBSReceiver *input=(LMOBSReceiver *)_player.usb;
     input.callerAddress=_pc;
     [input chooseRoute:self.lan?LMOBSLAN:LMOBSUSB port:_srtPort password:_srtSecret];
@@ -416,10 +426,26 @@ static NSString *LMIPv4(NSString *peer) {
         _panel.addressCopy.hidden=YES;
     }
     [_panel.settings setTitle:lan?@"  设置":@"  使用说明" forState:UIControlStateNormal];
-    BOOL video=[data[@"video"] boolValue],audio=[data[@"audio"] boolValue];
+    BOOL wantsAudio=_panel.sendAudio.isOn;
+    BOOL remote=[data[@"audioRemote"] boolValue];
+    BOOL confirmed=[data[@"audioConfirmed"] boolValue];
+    BOOL video=[data[@"video"] boolValue],audio=wantsAudio && [data[@"audio"] boolValue];
+    BOOL direct=video && !remote;
+    _panel.sendAudio.enabled=!_checking;
+    if(confirmed)
+        _panel.audioControlHint.text=wantsAudio?@"电脑已允许发送声音":@"电脑已停发声音，画面继续";
+    else if(remote)
+        _panel.audioControlHint.text=wantsAudio?@"等待电脑确认开启":@"手机已静音，等待电脑停发";
+    else if(direct)
+        _panel.audioControlHint.text=wantsAudio?@"当前连接只支持手机静音，遥控需新版电脑转发器":@"仅手机静音，电脑仍可能发送声音";
+    else if(lan && _pc.length)
+        _panel.audioControlHint.text=@"遥控需电脑转发器连接手机，请留空电脑 IP";
+    else
+        _panel.audioControlHint.text=@"连接新版电脑转发器后生效";
     UIColor *muted=[UIColor colorWithRed:.67 green:.76 blue:.81 alpha:1];
     _panel.video.text=video?@"接收中":[data[@"videos"] integerValue]?@"已中断":@"未收到";
-    _panel.audio.text=audio?@"接收中":[data[@"audios"] integerValue]?@"已中断":@"未收到";
+    _panel.audio.text=!wantsAudio?(confirmed?@"已停发":@"已静音"):
+        audio?@"接收中":remote && !confirmed?@"待确认":[data[@"audios"] integerValue]?@"等待恢复":@"未收到";
     _panel.video.textColor=video?_panel.diagnostics.tintColor:muted;
     _panel.audio.textColor=audio?_panel.diagnostics.tintColor:muted;
     if(!_player){
@@ -439,10 +465,14 @@ static NSString *LMIPv4(NSString *peer) {
     }else if([phase isEqual:@"receiving"]){
         title=video?(audio?@"音画接收中":@"已收到画面"):(audio?@"已收到声音":@"信号中断");
         hint=video&&audio?@"正在接收电脑 OBS 的实时画面和声音":video?@"等待 AAC 音频，请检查 OBS 混音轨":@"等待视频恢复";
+        if(video && !wantsAudio){
+            title=confirmed?@"仅画面传输中":@"画面接收中";
+            hint=confirmed?@"电脑已停止向本机发送声音":remote?@"手机已静音，等待电脑确认":@"手机已静音，电脑停发未确认";
+        }else if(video && remote && !confirmed && !audio)hint=@"正在确认电脑声音设置";
         if(lan && video && audio && [data[@"playoutMS"] intValue]>0){
             hint=[NSString stringWithFormat:@"音画共用时钟 · 播放缓冲目标 %@ 毫秒",data[@"playoutMS"]];
         }
-        state=video&&audio?2:1;
+        state=video && (audio || !wantsAudio)?2:1;
     }else if([data[@"retries"] integerValue]>0){
         hint=[NSString stringWithFormat:@"已重试 %@ 次 · 点「连接诊断」查看详情",data[@"retries"]];
     }

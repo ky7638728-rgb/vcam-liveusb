@@ -32,7 +32,7 @@ jobs:
         run: |
           set -euo pipefail
           xcodebuild -version
-          for name in clock obs-clock; do
+          for name in clock obs-clock audio-remote; do
             clang "Tests/$name.c" -o "$RUNNER_TEMP/$name"
             "$RUNNER_TEMP/$name"
           done
@@ -116,8 +116,8 @@ jobs:
           plutil -lint "$APP/Info.plist"
           test "$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")" = studio.livemaster.VCamUSB
           test "$(plutil -extract CFBundleDisplayName raw "$APP/Info.plist")" = '直播大师'
-          test "$(plutil -extract CFBundleShortVersionString raw "$APP/Info.plist")" = 0.1.6
-          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 7
+          test "$(plutil -extract CFBundleShortVersionString raw "$APP/Info.plist")" = 0.1.7
+          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 8
           test -n "$(plutil -extract NSLocalNetworkUsageDescription raw "$APP/Info.plist")"
           test -s "$APP/Assets.car"
           lipo "$APP/USBPlayer" -verify_arch arm64
