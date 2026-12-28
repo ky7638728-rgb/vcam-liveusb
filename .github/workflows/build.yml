@@ -1,4 +1,4 @@
-name: Build VCamUSB
+name: Build VCamUSB OBS IPA
 
 on:
   push:
@@ -19,20 +19,69 @@ env:
 jobs:
   app:
     name: Build iPhone app IPA
-    runs-on: macos-latest
+    runs-on: macos-15
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Install XcodeGen and ldid
-        run: brew install xcodegen ldid
+      - name: Check clocks, Xcode and build tools
+        working-directory: App
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          for name in clock obs-clock; do
+            clang "Tests/$name.c" -o "$RUNNER_TEMP/$name"
+            "$RUNNER_TEMP/$name"
+          done
+          for tool in xcodegen ldid cmake pkg-config; do
+            command -v "$tool" >/dev/null || brew install "$tool"
+          done
+          echo "SDK_VERSION=$(xcrun --sdk iphoneos --show-sdk-version)" >> "$GITHUB_ENV"
+
+      - name: Restore pinned iOS libraries
+        uses: actions/cache/restore@v4
+        id: ioslibs
+        with:
+          path: |
+            App/deps/install
+            App/build/licenses
+            App/build/dependencies.txt
+          key: vcam-arm64-v1-${{ env.SDK_VERSION }}-${{ hashFiles('App/build-obs-deps.sh') }}
+
+      - name: Build OpenSSL, SRT and FFmpeg for arm64
+        if: steps.ioslibs.outputs.cache-hit != 'true'
+        working-directory: App
+        run: |
+          set -euo pipefail
+          bash build-obs-deps.sh > "$RUNNER_TEMP/ioslibs.log" 2>&1 || {
+            tail -100 "$RUNNER_TEMP/ioslibs.log"
+            if [ -f deps/ffmpeg/ffbuild/config.log ]; then tail -40 deps/ffmpeg/ffbuild/config.log; fi
+            exit 1
+          }
+          cat build/dependencies.txt
+          for n in crypto ssl srt avcodec avformat avutil swresample; do
+            lipo -verify_arch arm64 "deps/install/lib/lib$n.a"
+          done
+
+      - name: Save verified dependencies
+        if: steps.ioslibs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            App/deps/install
+            App/build/licenses
+            App/build/dependencies.txt
+          key: ${{ steps.ioslibs.outputs.cache-primary-key }}
 
       - name: Generate Xcode project and build the app
         working-directory: App/Example
         run: |
           set -eu
           xcodegen generate
-          xcodebuild \
+          xcodebuild -quiet \
             -project USBPlayer.xcodeproj \
             -scheme USBPlayer \
             -configuration Release \
@@ -60,14 +109,34 @@ jobs:
             "$RUNNER_TEMP/ipa/Payload/USBPlayer.app/USBPlayer"
           (cd "$RUNNER_TEMP/ipa" && zip -qry "$GITHUB_WORKSPACE/VCamUSB.ipa" Payload)
 
+      - name: Verify IPA and record SHA-256
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/ipa/Payload/USBPlayer.app"
+          plutil -lint "$APP/Info.plist"
+          test "$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")" = studio.livemaster.VCamUSB
+          test "$(plutil -extract CFBundleDisplayName raw "$APP/Info.plist")" = '直播大师'
+          test "$(plutil -extract CFBundleShortVersionString raw "$APP/Info.plist")" = 0.1.1
+          test -s "$APP/Assets.car"
+          lipo -verify_arch arm64 "$APP/USBPlayer"
+          otool -L "$APP/USBPlayer"
+          unzip -tq VCamUSB.ipa
+          shasum -a 256 VCamUSB.ipa | tee SHA256.txt
+
       - name: Upload app artifact
         uses: actions/upload-artifact@v4
         with:
           name: VCamUSB-app
-          path: VCamUSB.ipa
+          path: |
+            VCamUSB.ipa
+            SHA256.txt
+            App/build/licenses/
+            App/build/dependencies.txt
+          retention-days: 7
           if-no-files-found: error
 
   tweak:
+    if: false  # This branch only produces the iOS application.
     name: Build rootless tweak package
     runs-on: macos-latest
     env:
@@ -76,7 +145,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
       - name: Restore Theos and iOS SDK cache
         id: theos-cache
         uses: actions/cache@v4
@@ -109,6 +177,7 @@ jobs:
           if-no-files-found: error
 
   release:
+    if: false
     name: Publish downloadable files
     needs: [app, tweak]
     runs-on: ubuntu-latest

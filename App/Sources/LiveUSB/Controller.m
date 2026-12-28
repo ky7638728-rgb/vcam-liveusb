@@ -1,5 +1,6 @@
 #import "include/LiveUSB.h"
 #import "Player.h"
+#import "LMOBSReceiver.h"
 #import "LMBackgroundAudioKeepAlive.h"
 #import "LMSuspensionAssertion.h"
 
@@ -24,6 +25,10 @@
 @implementation LMUSBPlayerViewController {
     LMPlayer *_player;
     UIStackView *_panel;
+    UISegmentedControl *_routes;
+    UIButton *_obsSetup;
+    NSString *_srtSecret;
+    NSUInteger _srtPort;
     UILabel *_stats;
     UIButton *_toggle;
     UIButton *_virtualToggle;
@@ -57,15 +62,20 @@
     _stats=[UILabel new];_stats.textColor=UIColor.whiteColor;
     _stats.font=[UIFont monospacedDigitSystemFontOfSize:14 weight:UIFontWeightMedium];
     _stats.numberOfLines=0;_stats.textAlignment=NSTextAlignmentCenter;
-    _stats.text=@"点击开始，等待直播大师 USB 输出";
-    UILabel *title=[UILabel new];title.text=@"直播大师  /  USB 音画 · 系统虚拟摄像头";
+    _stats.text=@"选择 OBS 连接方式，再开始接收";
+    UILabel *title=[UILabel new];title.text=@"VCamUSB  /  OBS 画面与声音";
     title.font=[UIFont boldSystemFontOfSize:18];title.textAlignment=NSTextAlignmentCenter;title.numberOfLines=0;
     _toggle=[self button:@"开始接收" selector:@selector(toggle)];
     _virtualToggle=[self button:@"" selector:@selector(toggleVirtual)];
     [self updateVirtualButton];
     UIButton *hide=[self button:@"收起 · 三指长按 0.7 秒唤出" selector:@selector(hide)];
-    _panel=[[UIStackView alloc] initWithArrangedSubviews:@[title,_stats,_toggle,_virtualToggle,hide]];
-    _panel.axis=UILayoutConstraintAxisVertical;_panel.spacing=10;
+    _srtPort=9000;
+    _routes=[[UISegmentedControl alloc] initWithItems:@[@"OBS · USB",@"OBS · 局域网"]];
+    _routes.selectedSegmentIndex=0;
+    [_routes addTarget:self action:@selector(selectRoute) forControlEvents:UIControlEventValueChanged];
+    _obsSetup=[self button:@"局域网设置 · 9000" selector:@selector(configureSRT)];
+    _panel=[[UIStackView alloc] initWithArrangedSubviews:@[title,_routes,_stats,_obsSetup,_toggle,_virtualToggle,hide]];
+    _panel.axis=UILayoutConstraintAxisVertical;_panel.spacing=6;
     _panel.backgroundColor=[UIColor colorWithWhite:0.09 alpha:0.94];
     _panel.layer.cornerRadius=18;
     _panel.layoutMarginsRelativeArrangement=YES;
@@ -208,6 +218,48 @@
     else [self stopBackgroundExecution];
     [self updatePanel];
 }
+- (void)selectRoute {
+    if(!_player){
+        _stats.text=_routes.selectedSegmentIndex?@"点击开始后等待 OBS 局域网连接":@"点击开始后使用电脑转发器配对";
+        return;
+    }
+    LMOBSReceiver *input=(LMOBSReceiver *)_player.usb;
+    [input chooseRoute:_routes.selectedSegmentIndex?LMOBSLAN:LMOBSUSB port:_srtPort password:_srtSecret];
+    [self updatePanel];
+}
+- (void)configureSRT {
+    if(_player || self.presentedViewController)return;
+    UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"OBS 局域网接收"
+        message:@"端口 1024–65535。临时密码可留空，仅在可信网络测试。"
+        preferredStyle:UIAlertControllerStyleAlert];
+    NSString *port=@(_srtPort).stringValue;
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *f){
+        f.text=port; f.keyboardType=UIKeyboardTypeNumberPad;
+    }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *f){
+        f.secureTextEntry=YES; f.keyboardType=UIKeyboardTypeASCIICapable;
+        f.placeholder=@"临时密码 · 10–79 位英文字母或数字";
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weak=self;
+    __weak UIAlertController *dialog=alert;
+    [alert addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
+        typeof(self) owner=weak;
+        if(!owner || owner->_player)return;
+        NSString *value=dialog.textFields.firstObject.text;
+        NSString *secret=dialog.textFields.lastObject.text;
+        NSInteger number=value.integerValue;
+        if(number<1024 || number>65535 || ![value isEqualToString:@(number).stringValue] ||
+           (secret.length && ![[NSPredicate predicateWithFormat:@"SELF MATCHES %@",@"[a-zA-Z0-9]{10,79}"] evaluateWithObject:secret])){
+            owner->_stats.text=@"端口或密码格式有误，已保留原设置";return;
+        }
+        owner->_srtPort=number; owner->_srtSecret=[secret copy];
+        [owner->_obsSetup setTitle:[NSString stringWithFormat:@"局域网设置 · %@ · %@",value,secret.length?@"有密码":@"无密码"]
+                           forState:UIControlStateNormal];
+        [owner selectRoute];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
 - (void)toggle {
     if (_player) {[self finish:@"已停止"];return;}
     if (!_visible || UIApplication.sharedApplication.applicationState!=UIApplicationStateActive) return;
@@ -222,6 +274,9 @@
     _previousIdle=UIApplication.sharedApplication.idleTimerDisabled;
     UIApplication.sharedApplication.idleTimerDisabled=YES;
     _player=[LMPlayer new];
+    _obsSetup.hidden=YES;
+    [(LMOBSReceiver *)_player.usb chooseRoute:_routes.selectedSegmentIndex?LMOBSLAN:LMOBSUSB
+                                         port:_srtPort password:_srtSecret];
     _player.display.frame=self.view.bounds;
     [self.view.layer insertSublayer:_player.display atIndex:0];
     if (![_player start]) {[self finish:_player.failure];return;}
@@ -253,6 +308,8 @@
     [self stopBackgroundExecution];
     UIApplication.sharedApplication.idleTimerDisabled=_previousIdle;
     [AVAudioSession.sharedInstance setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:NULL];
+    _srtSecret=nil;_obsSetup.hidden=NO;
+    [_obsSetup setTitle:[NSString stringWithFormat:@"局域网设置 · %lu",(unsigned long)_srtPort] forState:UIControlStateNormal];
     _stats.text=message;_panel.hidden=NO;
     [_toggle setTitle:@"重新接收" forState:UIControlStateNormal];
 }

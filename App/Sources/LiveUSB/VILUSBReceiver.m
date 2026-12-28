@@ -13,7 +13,7 @@
 #include <math.h>
 #include <string.h>
 
-enum { VILUSBHello = 1, VILUSBReadyPacket = 2, VILUSBPCM = 4, VILUSBAck = 5, VILUSBClose = 6, VILUSBError = 7, VILUSBPNG = 8, VILUSBHeartbeatPacket = 9, VILUSBH264 = 10, VILUSBStatus = 11, VILUSBReconfigurePacket = 12, VILUSBReconfigured = 13 };
+enum { VILUSBHello = 1, VILUSBReadyPacket = 2, VILUSBPCM = 4, VILUSBAck = 5, VILUSBClose = 6, VILUSBError = 7, VILUSBPNG = 8, VILUSBHeartbeatPacket = 9, VILUSBH264 = 10, VILUSBStatus = 11, VILUSBReconfigurePacket = 12, VILUSBReconfigured = 13, VILUSBTransport = 14 };
 static NSString * const VILUSBCameraPresentation = @"camera-latest-v1";
 static NSString * const VILUSBReconfigureCapability = @"video-reconfigure-v1";
 static NSString * const VILUSBVideoRecoveryCapability = @"video-keyframe-recovery-v1";
@@ -129,6 +129,7 @@ static BOOL VILUSBRememberTrust(NSDictionary *trust) {
 @property(nonatomic) NSTimeInterval windowFeedbackAt;
 @property(nonatomic) uint32_t videoFlowRevision;
 @property(nonatomic) BOOL waitingForKeyframe;
+@property(nonatomic) uint32_t obsSequence;
 @property(nonatomic) NSTimeInterval openedAt;
 @property(nonatomic) NSTimeInterval lastPacketAt;
 @end
@@ -355,6 +356,22 @@ static BOOL VILUSBRememberTrust(NSDictionary *trust) {
         if (self.failedPairAttempts >= 5) [self end:reason]; else [self closePeer]; return YES;
     }
     NSDictionary *quality = value[@"quality"];
+    if (self.onOBSTransport) {
+        NSArray *offers=value[@"capabilities"];
+        if (![quality isKindOfClass:NSDictionary.class] || ![quality[@"protocolVersion"] isEqual:@4] ||
+            ![quality[@"encoding"] isEqual:@"mpegts"] || ![quality[@"timing"] isEqual:@"source"] ||
+            ![offers isKindOfClass:NSArray.class] || ![offers containsObject:@"obs-mpegts-v1"] ||
+            ![value[@"projectId"] isEqual:@"obs-relay"]) {
+            [self error:@"obs-source-required" peer:peer]; [self closePeer]; return YES;
+        }
+        NSDictionary *ready=@{@"projectId":@"obs-relay", @"sessionId":value[@"sessionId"],
+            @"sourceVersion":version, @"quality":quality, @"capabilities":@[@"obs-mpegts-v1"]};
+        peer.quality=quality; peer.ready=YES; self.authenticated=YES;
+        peer.lastPacketAt=NSProcessInfo.processInfo.systemUptime;
+        [self sendType:VILUSBReadyPacket sequence:0 data:VILUSBJSON(ready) peer:peer];
+        if (self.onReady) self.onReady(self,ready);
+        return YES;
+    }
     // Malformed JSON never receives numeric selectors or changes the active contract.
     if (!VILUSBQualityValid(quality)) {
         [self error:@"receiver-outdated" peer:peer]; [self closePeer]; return YES;
@@ -472,6 +489,12 @@ static BOOL VILUSBRememberTrust(NSDictionary *trust) {
         uint32_t mediaLength=timed?(length>=8?length-8:0):length;
         BOOL valid = memcmp(bytes, "DSHU", 4) == 0 && bytes[4] == 1 && bytes[6] == 0 && bytes[7] == 0;
         if (!peer.ready) valid = valid && type == VILUSBHello && sequence == 0 && length > 0 && length <= 4096;
+        else if (self.onOBSTransport) {
+            BOOL media = type==VILUSBTransport && sequence && sequence==peer.obsSequence+1 &&
+                         length>=188 && length<=65424 && length%188==0;
+            BOOL control = (type==VILUSBHeartbeatPacket || type==VILUSBClose) && !length && !sequence;
+            valid = valid && (media || control);
+        }
         else if (type == VILUSBPNG) valid = valid && [peer.quality[@"protocolVersion"] integerValue] == 2 && sequence > 0 && length >= 65 && length <= VILMaxPNG + 32;
         else if (type == VILUSBH264) valid = valid && [peer.quality[@"protocolVersion"] integerValue] == 3 && sequence > 0 && mediaLength >= 37 && mediaLength <= VILMaxH264 + 32;
         else if (type == VILUSBReconfigurePacket) valid = valid && sequence > 0 && length > 0 && length <= 4096;
@@ -485,6 +508,13 @@ static BOOL VILUSBRememberTrust(NSDictionary *trust) {
         if (type == VILUSBHello) { if (![self hello:payload peer:peer]) [self invalid:peer]; continue; }
         if (type == VILUSBClose) { [self end:@"disconnected"]; return; }
         peer.lastPacketAt = NSProcessInfo.processInfo.systemUptime;
+        if (type == VILUSBTransport) {
+            const uint8_t *ts=payload.bytes;
+            for (NSUInteger i=0;i<length;i+=188) if (ts[i]!=0x47) { [self invalid:peer]; return; }
+            peer.obsSequence=sequence;
+            if (!self.onOBSTransport || !self.onOBSTransport(payload)) { [self end:@"obs-overrun"]; return; }
+            continue;
+        }
         if (type == VILUSBHeartbeatPacket) { if (self.onHeartbeat) self.onHeartbeat(self); continue; }
         if (type == VILUSBReconfigurePacket) { [self reconfigure:payload sequence:sequence peer:peer]; continue; }
         NSTimeInterval presentation=NAN;

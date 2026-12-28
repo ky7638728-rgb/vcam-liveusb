@@ -17,6 +17,8 @@ typedef void (^VILUSBClosed)(VILUSBReceiver *, NSString *);
 @property(atomic, readonly) BOOL supportsVideoRecovery;
 @property(atomic, readonly) BOOL supportsAVSync;
 @property(atomic, readonly) NSUInteger failedPairAttempts;
+// Setting this requires an OBS MPEG-TS peer. Legacy test-pattern sends are rejected.
+@property(nonatomic, copy) BOOL (^onOBSTransport)(NSData *);
 @property(nonatomic, copy) VILUSBReady onReady;
 @property(nonatomic, copy) VILUSBImage onPNG;
 @property(nonatomic, copy) VILUSBImage onH264;

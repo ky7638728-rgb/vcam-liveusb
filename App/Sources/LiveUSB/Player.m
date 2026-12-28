@@ -1,4 +1,5 @@
 #import "Player.h"
+#import "LMOBSReceiver.h"
 #import "LMVCamBridge.h"
 #import <QuartzCore/QuartzCore.h>
 #import <AudioToolbox/AudioToolbox.h>
@@ -79,7 +80,7 @@ static CMSampleBufferRef LMPacket(NSData *data, CMFormatDescriptionRef fmt,
 }
 - (instancetype)init {
     if ((self=[super init])) {
-        _usb=[[VILUSBReceiver alloc] initWithPort:6193];
+        _usb=[[LMOBSReceiver alloc] initWithPort:6193];
         _display=[AVSampleBufferDisplayLayer layer];
         _display.videoGravity=AVLayerVideoGravityResizeAspect;
         _sound=[AVSampleBufferAudioRenderer new];
@@ -292,7 +293,7 @@ static CMSampleBufferRef LMPacket(NSData *data, CMFormatDescriptionRef fmt,
     };
     _usb.onClosed=^(VILUSBReceiver *u,NSString *reason){
         LMPlayer *p=weak;
-        if (!p.failure.length) p.failure=@"连接已结束，请重新配对";
+        if (!p.failure.length) p.failure=[(LMOBSReceiver *)u inputStatus] ?: @"输入已停止";
     };
     NSError *err=nil;
     if (![_usb start:&err]) {self.failure=err.localizedDescription?:@"USB 监听失败";return NO;}
@@ -321,8 +322,9 @@ static CMSampleBufferRef LMPacket(NSData *data, CMFormatDescriptionRef fmt,
             }
         }
     }
-    if (!_usb.authenticated) return [NSString stringWithFormat:@"等待电脑连接\n配对码  %@%@",_usb.pairCode,virtualStatus];
-    return [NSString stringWithFormat:@"USB 已连接 · %@\n视频入队 %.1f FPS · %lu 帧\nPCM 已入队 %lu 包\n最近一帧入队时距计划播放 %+.0f ms\n端到端延迟未测量%@",
-        self.dimensions?:@"等待关键帧",_fps,(unsigned long)n,(unsigned long)self.audioBlocks,self.bufferMS,virtualStatus];
+    NSString *input=[(LMOBSReceiver *)_usb routeSummary] ?: @"等待 OBS";
+    if (!_usb.authenticated) return [input stringByAppendingString:virtualStatus];
+    return [NSString stringWithFormat:@"%@ · %@\n视频入队 %.1f FPS · %lu 帧\nPCM 已入队 %lu 包\n最近一帧入队时距计划播放 %+.0f ms\n端到端延迟未测量%@",
+        input,self.dimensions?:@"等待关键帧",_fps,(unsigned long)n,(unsigned long)self.audioBlocks,self.bufferMS,virtualStatus];
 }
 @end
