@@ -112,6 +112,7 @@ static int LMInterrupt(void *opaque) {
     NSString *_phase,*_lastStage;
     int _lastError;
     BOOL _videoLive,_audioLive;
+    int _playoutMS;
     LMOBSClock _timing;
     BOOL _needIDR;
 }
@@ -162,7 +163,8 @@ static int LMInterrupt(void *opaque) {
         [self expireSignals:CACurrentMediaTime()];
         return @{@"phase":_phase?:@"waiting",@"video":@(_videoLive),@"audio":@(_audioLive),
                  @"videos":@(_attemptVideos),@"audios":@(_attemptAudios),@"retries":@(_retries),
-                 @"error":@(_lastError),@"stage":_lastStage?:@""};
+                 @"error":@(_lastError),@"stage":_lastStage?:@"",
+                 @"playoutMS":@(self.receiving?_playoutMS:0)};
     }
 }
 - (void)connectedAttempt:(LMOBSAttempt *)a {
@@ -290,7 +292,7 @@ static int LMInterrupt(void *opaque) {
 - (void)audio:(NSData *)pcm pts:(double)pts attempt:(LMOBSAttempt *)a {
     if(_needIDR || !pcm.length)return;
     double due=LMDue(&_timing,pts),now=CACurrentMediaTime();
-    if(!isfinite(due)||due<now-.09||due>now+.45)return;
+    if(!LMAudioInWindow(&_timing,due,now,pcm.length))return;
     @synchronized(self){
         if(_active!=a || a.cancelled || !self.receiving || a.fifo.reason)return;
         if(self.onTimedPCM)self.onTimedPCM(self,pcm,++_audios,due);
@@ -314,10 +316,14 @@ static int LMInterrupt(void *opaque) {
     BOOL start=_needIDR;
     if(!(flags&12) || (start && (flags&7)!=7))return;
     NSData *bytes=[NSData dataWithBytes:p->data length:(NSUInteger)p->size];
+    // Select once per decodable epoch. Retain the original margin for USB
+    // and for streams whose first picture needs decode-order reordering.
+    if(start)_timing=LMStartClock(a.route==LMOBSLAN,p->dts!=AV_NOPTS_VALUE && p->dts!=p->pts);
     double due=LMVideoTime(&_timing,pts,now);
     @synchronized(self){
         if(_active!=a || a.cancelled || a.fifo.reason)return;
         if(start){
+            _playoutMS=LMPlayoutMS(&_timing);
             ++_epoch;
             if(self.onReconfigure)self.onReconfigure(self,@{@"encoding":@"h264"},^(BOOL ok){});
             if(self.onReady)self.onReady(self,@{@"sourceEpoch":@(_epoch)});
@@ -345,7 +351,9 @@ static int LMInterrupt(void *opaque) {
     int result=AVERROR(ENOMEM);
     if(!f||!p){a.fatal=YES;goto cleanup;}
     f->interrupt_callback=(AVIOInterruptCB){LMInterrupt,(__bridge void *)a};
-    f->probesize=1024*1024;f->max_analyze_duration=1000000;f->max_streams=16;
+    // The LAN input is already known to be MPEG-TS. Bound header read-ahead
+    // so the initial clock anchor is not set from a long backlogged burst.
+    f->probesize=usb?1024*1024:64*1024;f->max_analyze_duration=1000000;f->max_streams=16;
     if(usb){
         uint8_t *buf=av_malloc(32768);
         if(!buf){a.fatal=YES;goto cleanup;}
@@ -356,8 +364,8 @@ static int LMInterrupt(void *opaque) {
         av_dict_set(&opts,"rw_timeout","3500000",0);
         if(a.secret.length)av_dict_set(&opts,"passphrase",a.secret.UTF8String,0);
         NSString *url=a.peer.length
-          ? [NSString stringWithFormat:@"srt://%@:%lu?mode=caller&transtype=live&latency=200000&connect_timeout=3500",a.peer,(unsigned long)a.port]
-          : [NSString stringWithFormat:@"srt://0.0.0.0:%lu?mode=listener&transtype=live&latency=120000&listen_timeout=30000000",(unsigned long)a.port];
+          ? [NSString stringWithFormat:@"srt://%@:%lu?mode=caller&transtype=live&latency=%d&connect_timeout=3500",a.peer,(unsigned long)a.port,LMSRTLatencyUS]
+          : [NSString stringWithFormat:@"srt://0.0.0.0:%lu?mode=listener&transtype=live&latency=%d&listen_timeout=30000000",(unsigned long)a.port,LMSRTLatencyUS];
         // This returns only after the SRT handshake. MPEG-TS probing can
         // still block if the sender connects without sending program data.
         result=avio_open2(&io,url.UTF8String,AVIO_FLAG_READ,&f->interrupt_callback,&opts);

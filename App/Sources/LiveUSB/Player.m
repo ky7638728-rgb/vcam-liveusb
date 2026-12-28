@@ -267,7 +267,8 @@ static CMSampleBufferRef LMPacket(NSData *data, CMFormatDescriptionRef fmt,
     _usb.onReady=^(VILUSBReceiver *u,NSDictionary *identity) {
         LMPlayer *p=weak;if(!p)return;
         if (!u.supportsAVSync) {p.failure=@"请使用支持音画同步的助手及 H.264 模式";return;}
-        [p->_clock setRate:1 time:CMClockGetTime(CMClockGetHostTimeClock())];
+        CMTime anchor=CMClockGetTime(CMClockGetHostTimeClock());
+        [p->_clock setRate:1 time:anchor atHostTime:anchor];
     };
     _usb.onH264=^(VILUSBReceiver *u,NSData *d,uint32_t seq,NSDictionary *meta,void(^done)(BOOL)){
         LMPlayer *p=weak;
@@ -289,7 +290,13 @@ static CMSampleBufferRef LMPacket(NSData *data, CMFormatDescriptionRef fmt,
     };
     _usb.onReconfigure=^(VILUSBReceiver *u,NSDictionary *quality,void(^done)(BOOL)){
         LMPlayer *p=weak;
-        [p clearVideo]; done(p!=nil);
+        if(!p){done(NO);return;}
+        // Before the next keyframe, retire both queues from the old epoch.
+        // A foreground-only preview toggle does not enter this path.
+        p->_clock.rate=0;
+        [p->_sound flush];
+        [p clearVideo];
+        done(YES);
     };
     _usb.onClosed=^(VILUSBReceiver *u,NSString *reason){
         LMPlayer *p=weak;

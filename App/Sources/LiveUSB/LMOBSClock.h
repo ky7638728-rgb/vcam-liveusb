@@ -5,10 +5,25 @@
 
 // Map a common MPEG-TS time base to the monotonic phone clock. Initial
 // anchor always comes from a decodable video access unit.
-typedef struct {int active;double offset,minimum,since,lastPTS,lastAt;} LMOBSClock;
+typedef struct {
+    int active, lowDelay;
+    double offset, minimum, since, lastPTS, lastAt, target;
+} LMOBSClock;
+enum { LMSRTLatencyUS=120000, LMLANPlayoutMS=120, LMDefaultPlayoutMS=200 };
+static inline LMOBSClock LMStartClock(int lan, int reordered){
+    return (LMOBSClock){.lowDelay=lan && !reordered};
+}
+static inline int LMPlayoutMS(const LMOBSClock *clock){
+    return clock->lowDelay ? LMLANPlayoutMS : LMDefaultPlayoutMS;
+}
+static inline int LMAudioInWindow(const LMOBSClock *clock, double due, double now, size_t pcmBytes){
+    if(!isfinite(due) || !pcmBytes || due<now-.09 || due>now+.45)return 0;
+    // Mono s16 at 48 kHz. Do not play an expired packet over a later picture.
+    return !clock->lowDelay || due+(double)(pcmBytes/2)/48000.0>now;
+}
 static inline int LMRetryMS(unsigned retry){return retry>=4?4000:250*(1<<retry);}
 static inline double LMDue(const LMOBSClock *clock,double pts){
-    return clock->active && isfinite(pts)?pts+clock->offset+0.200:NAN;
+    return clock->active && isfinite(pts)?pts+clock->offset+LMPlayoutMS(clock)/1000.0:NAN;
 }
 static inline int LMVideoJump(const LMOBSClock *clock,double pts,double now){
     if(!clock->active)return 0;
@@ -17,9 +32,22 @@ static inline int LMVideoJump(const LMOBSClock *clock,double pts,double now){
 }
 static inline double LMVideoTime(LMOBSClock *clock,double pts,double now){
     double observed=now-pts;
-    if(!clock->active)*clock=(LMOBSClock){1,observed,observed,now,pts,now};
+    if(!clock->active){
+        clock->active=1;
+        clock->offset=clock->target=clock->minimum=observed;
+        clock->since=clock->lastAt=now;
+    }
     clock->minimum=fmin(clock->minimum,observed);
-    if(now-clock->since>=5.0){
+    if(clock->lowDelay){
+        // A slow packet must not pull the whole timeline back. Sample the
+        // least-delayed arrival each second, then slew both tracks together.
+        if(now-clock->since>=1.0){
+            clock->target=clock->minimum;
+            clock->since=now;clock->minimum=observed;
+        }
+        double step=fmin(.100,fmax(0.,now-clock->lastAt))*.001;
+        clock->offset+=fmax(-step,fmin(step,clock->target-clock->offset));
+    }else if(now-clock->since>=5.0){
         clock->offset+=fmax(-.005,fmin(.005,clock->minimum-clock->offset));
         clock->since=now;clock->minimum=observed;
     }

@@ -1,9 +1,43 @@
-// Optional future native clock test, no media hardware needed.
+// Shared media timeline checks, no media hardware needed.
 #include "../Sources/LiveUSB/LMOBSClock.h"
 #include <assert.h>
 #include <stdio.h>
 
+static void checkLAN(void) {
+    LMOBSClock clock=LMStartClock(1,0);
+    assert(isnan(LMDue(&clock,42)));
+    double first=LMVideoTime(&clock,42,1000);
+    assert(fabs(first-1000.120)<1e-7);
+    assert(fabs(LMDue(&clock,41.982)-first+.018)<1e-7);
+    assert(LMAudioInWindow(&clock,first-.018,1000.055,2048));
+    assert(LMAudioInWindow(&clock,first,first+.010,2048));
+    assert(!LMAudioInWindow(&clock,first,first+.025,2048));
+    assert(!LMAudioInWindow(&clock,NAN,1000,2048));
+    // A slow frame should not re-anchor both tracks or wait for a new IDR.
+    assert(!LMVideoJump(&clock,42+1./30,1000+1./30+.210));
+    double previous=first, initial=clock.offset;
+    for(int i=1;i<=360;i++){
+        double pts=42+i/30.;
+        double now=1000+i/30.-i*.00001+(i%13==0?.014:0);
+        double before=clock.offset;
+        assert(!LMVideoJump(&clock,pts,now));
+        double video=LMVideoTime(&clock,pts,now);
+        assert(video>previous && fabs(clock.offset-before)<=.0001001);
+        assert(fabs(LMDue(&clock,pts+.037)-video-.037)<1e-7);
+        previous=video;
+    }
+    assert(clock.offset<initial-.002);
+    assert(LMVideoJump(&clock,0,1012.1));
+    clock=LMStartClock(1,0);
+    assert(fabs(LMVideoTime(&clock,0,1013)-1013.120)<1e-7);
+    clock=LMStartClock(1,1);
+    assert(fabs(LMVideoTime(&clock,6,1020)-1020.200)<1e-7);
+    clock=LMStartClock(0,0);
+    assert(fabs(LMVideoTime(&clock,0,1030)-1030.200)<1e-7);
+}
+
 int main(void) {
+    checkLAN();
     LMOBSClock clock={0};
     assert(isnan(LMDue(&clock,42)));
     double v=LMVideoTime(&clock,42,1000);

@@ -4,6 +4,7 @@
 #import "include/LiveUSB.h"
 #import "Player.h"
 #import "LMOBSReceiver.h"
+#import "LMOBSClock.h"
 #import "LMBackgroundAudioKeepAlive.h"
 #import "LMSuspensionAssertion.h"
 #include <arpa/inet.h>
@@ -302,7 +303,7 @@ static NSString *LMIPv4(NSString *peer) {
         [self note:@"USB 直连" detail:@"用数据线连接并信任电脑。在电脑转发器中输入本页配对码。OBS 使用本机 SRT 地址，混音选择 AAC。配对码仅在当前连接有效。"];return;
     }
     _ip=LMIPv4(_pc);
-    NSString *url=[NSString stringWithFormat:@"srt://%@:%lu?mode=%@&transtype=live&latency=200000",_pc.length?_pc:(_ip?:@"手机IP"),(unsigned long)_srtPort,_pc.length?@"listener":@"caller"];
+    NSString *url=[NSString stringWithFormat:@"srt://%@:%lu?mode=%@&transtype=live&latency=%d",_pc.length?_pc:(_ip?:@"手机IP"),(unsigned long)_srtPort,_pc.length?@"listener":@"caller",LMSRTLatencyUS];
     if(_player){
         NSString *hint=[NSString stringWithFormat:@"电脑 OBS 的自定义服务器\n%@\n\n%@\n调整连接方式或端口前，请先停止接收。",url,_srtSecret.length?@"两端须使用同一个临时密码。":@"未设置密码，仅在可信网络使用。"];
         [self note:@"当前连接设置" detail:hint];return;
@@ -438,6 +439,9 @@ static NSString *LMIPv4(NSString *peer) {
     }else if([phase isEqual:@"receiving"]){
         title=video?(audio?@"音画接收中":@"已收到画面"):(audio?@"已收到声音":@"信号中断");
         hint=video&&audio?@"正在接收电脑 OBS 的实时画面和声音":video?@"等待 AAC 音频，请检查 OBS 混音轨":@"等待视频恢复";
+        if(lan && video && audio && [data[@"playoutMS"] intValue]>0){
+            hint=[NSString stringWithFormat:@"音画共用时钟 · 播放缓冲目标 %@ 毫秒",data[@"playoutMS"]];
+        }
         state=video&&audio?2:1;
     }else if([data[@"retries"] integerValue]>0){
         hint=[NSString stringWithFormat:@"已重试 %@ 次 · 点「连接诊断」查看详情",data[@"retries"]];
